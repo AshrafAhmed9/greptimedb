@@ -262,6 +262,20 @@ where
             .map_err(std::io::Error::other)
     }
 
+    /// Invalidates all resident entries. Existing readers may retain their values.
+    pub fn invalidate_all(&self) {
+        self.inner.invalidate_all();
+    }
+
+    /// Samples cache occupancy without touching the admission policy.
+    pub fn stats(&self) -> crate::CacheStats {
+        crate::CacheStats {
+            capacity: self.capacity(),
+            used: self.weighted_size(),
+            entries: self.entry_count(),
+        }
+    }
+
     /// Returns the configured weight capacity.
     pub fn capacity(&self) -> u64 {
         self.capacity
