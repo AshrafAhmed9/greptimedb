@@ -26,7 +26,7 @@ pub(crate) mod version;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
@@ -36,7 +36,7 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
 use common_time::timestamp::TimeUnit;
-pub(crate) use context::{RegionStopToken, SeriesIndexPublishFailure};
+pub(crate) use context::{RegionContext, RegionContextRef, SeriesIndexPublishFailure};
 use datafusion_common::ScalarValue;
 use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
@@ -59,12 +59,11 @@ use store_api::region_request::{PathType, StagingPartitionDirective};
 use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
-use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::{CompactionStateRef, progress};
-use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
+use crate::engine::region_hook::PendingManifestHook;
 use crate::error::{
     EndStagingSnafu, Error, InvalidPartitionExprSnafu, JoinSnafu,
     PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
@@ -87,7 +86,6 @@ use crate::region::version::{
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileFormat, FileMeta, FileMetaRef, FileTimeRange};
 use crate::sst::file_map::FileMap;
-use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::{SstStatistics, SstVersion};
@@ -1051,13 +1049,10 @@ impl MitoRegion {
             append_mode: None,
         });
         let action_list = RegionMetaActionList::with_action(action);
-        match context::update_locked(
-            &self.region_ctx,
-            manager,
-            action_list,
-            ManifestTarget::Committed,
-        )
-        .await
+        match self
+            .region_ctx
+            .update_locked(manager, action_list, ManifestTarget::Committed)
+            .await
         {
             Ok(pending) => {
                 info!(
@@ -1637,7 +1632,7 @@ impl MitoRegion {
 
         self.state_control().ensure_leader_lease_or_downgrading()?;
         self.state_control().begin_staging_commit()?;
-        let mut result = context::commit_staged_locked(&self.region_ctx, manager).await;
+        let mut result = self.region_ctx.commit_staged_locked(manager).await;
         if let Ok((pending, committed)) = &mut result {
             info!(
                 "Successfully committed staged manifests for region {}, new version: {}",
@@ -1804,33 +1799,6 @@ impl IndexBuildSource {
         Ok(file)
     }
 }
-
-/// State, manifest and lifecycle shared by tasks for one region instance.
-#[derive(Debug)]
-pub(crate) struct RegionContext {
-    /// Serializes publication with state changes that must exclude commits.
-    manager: tokio::sync::RwLock<RegionManifestManager>,
-    /// Fixed at open so edit producers can intern metadata without taking the lock.
-    file_metadata_interner: FileMetadataInternerRef,
-    conditional_publication: bool,
-    /// State control shared by the worker and background manifest writers.
-    state_control: RegionStateControl,
-    /// Whether a tail replay's manifest update has an uncertain result: it may be saved in
-    /// storage without being applied to this instance's manifest. Tracked only without
-    /// conditional publication, where a later update takes a new version instead of
-    /// conflicting with a saved one. A value left by an ended replay task keeps discards busy
-    /// until a replay of this instance publishes or the region is reopened.
-    replay_publication_uncertain: AtomicBool,
-    /// Optional region hook for observing manifest mutations.
-    hook: Option<RegionHookRef>,
-    /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
-    stopped: CancellationToken,
-    /// Notifications that the region became writable sent to its worker.
-    #[cfg(test)]
-    pub(crate) writable_notifications: AtomicUsize,
-}
-
-pub(crate) type RegionContextRef = Arc<RegionContext>;
 
 /// Regions indexed by ids.
 #[derive(Debug, Default)]

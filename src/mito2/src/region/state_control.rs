@@ -96,21 +96,6 @@ pub(crate) enum AwaitedPromotion {
     OtherOrUnknownMigration,
 }
 
-/// Blocks lease and catchup promotions before the region cancels its tasks.
-pub(crate) fn mark_stopped(control: &RegionStateControl) {
-    control.promotion_fence.lock().unwrap().stopped = true;
-}
-
-/// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
-pub(crate) fn with_current_split_base<T>(
-    control: &RegionStateControl,
-    export: &Arc<SplitExport>,
-    prepare: impl FnOnce() -> T,
-) -> Result<T> {
-    let _fence = control.lock_for_split_base(export)?;
-    Ok(prepare())
-}
-
 impl RegionStateControl {
     /// Initializes the state of a newly opened region.
     pub(crate) fn new(
@@ -471,6 +456,21 @@ impl RegionStateControl {
                 None
             }
         }
+    }
+
+    /// Blocks lease and catchup promotions before the region cancels its tasks.
+    pub(super) fn mark_stopped(&self) {
+        self.promotion_fence.lock().unwrap().stopped = true;
+    }
+
+    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
+    pub(super) fn with_current_split_base<T>(
+        &self,
+        export: &Arc<SplitExport>,
+        prepare: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _fence = self.lock_for_split_base(export)?;
+        Ok(prepare())
     }
 
     /// Records the start of a downgrade and requests the Downgrading role.

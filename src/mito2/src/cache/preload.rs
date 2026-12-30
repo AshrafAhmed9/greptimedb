@@ -52,7 +52,7 @@ use crate::metrics::{
     WRITE_CACHE_INFLIGHT_DOWNLOAD,
 };
 use crate::region::version::Version;
-use crate::region::{LeaderState, MitoRegion, MitoRegionRef, RegionStopToken};
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
 use crate::sst::location;
 use crate::worker::WorkerListener;
@@ -710,7 +710,7 @@ async fn execute_preload_job(
         };
         handle
     };
-    let region_cancel = region.region_ctx.stop_token();
+    let region_cancel = region.region_ctx.child_token();
     drop(region);
 
     let permit = EditPreloadPermit {
@@ -897,7 +897,7 @@ impl Drop for InflightDownloadGuard {
 pub(crate) struct EditPreloadPermit {
     bandwidth: Option<Arc<ByteBucket>>,
     scheduler_cancel: CancellationToken,
-    region_cancel: RegionStopToken,
+    region_cancel: CancellationToken,
 }
 
 impl EditPreloadPermit {
@@ -946,7 +946,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: None,
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: RegionStopToken::default(),
+            region_cancel: CancellationToken::default(),
         }
     }
 
@@ -956,7 +956,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: RegionStopToken::default(),
+            region_cancel: CancellationToken::default(),
         }
     }
 }

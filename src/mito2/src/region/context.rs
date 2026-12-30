@@ -41,13 +41,14 @@ use crate::manifest::action::{
 };
 use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::region::state::Publication;
-use crate::region::state_control::{self, RegionStateControl};
+use crate::region::state_control::RegionStateControl;
 use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionContext,
-    RegionOperation, RegionState, TailPublication, TailPublicationStale,
+    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionOperation,
+    RegionState, TailPublication, TailPublicationStale,
 };
 use crate::series_index::SeriesIndexPublication;
 use crate::sst::file::{FileMeta, FileTimeRange, RegionFileId};
+use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::wal::EntryId;
 
 /// Distinguishes a validation refusal before the manifest update from a failed
@@ -59,83 +60,32 @@ pub(crate) enum SeriesIndexPublishFailure {
     CommitAttemptFailed(Error),
 }
 
-/// Commits the catchup of a region whose manifest is published conditionally as
-/// [RegionContext::commit_catchup] does, with `edit` and under the caller's manifest write lock. The
-/// caller decides whether the region's worker applies `edit` to the region's version.
-pub(crate) async fn commit_catchup_locked(
-    ctx: &RegionContext,
-    manager: &mut RegionManifestManager,
-    edit: RegionEdit,
-    abandoned: impl FnOnce() -> bool,
-) -> Result<PendingManifestHook> {
-    let region_id = manager.manifest().metadata.region_id;
-    ctx.state_control.ensure_can_commit_catchup()?;
-    // The migration may have rolled back since the caller of the catchup gave up.
-    ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
-    let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
-    let action_list_for_hook = ctx.hook.as_ref().map(|_| action_list.clone());
-    let version = manager
-        .update_with_verification(action_list, ManifestTarget::Committed, false, || true)
-        .await?;
-    let pending = PendingManifestHook::new(
-        region_id,
-        action_list_for_hook,
-        version,
-        ctx.hook.clone(),
-        false,
-    );
-    Ok(pending)
+/// State, manifest and lifecycle shared by tasks for one region instance.
+#[derive(Debug)]
+pub(crate) struct RegionContext {
+    /// Serializes publication with state changes that must exclude commits.
+    pub(super) manager: RwLock<RegionManifestManager>,
+    /// Fixed at open so edit producers can intern metadata without taking the lock.
+    file_metadata_interner: FileMetadataInternerRef,
+    conditional_publication: bool,
+    /// State control shared by the worker and background manifest writers.
+    pub(super) state_control: RegionStateControl,
+    /// Whether a tail replay's manifest update has an uncertain result: it may be saved in
+    /// storage without being applied to this instance's manifest. Tracked only without
+    /// conditional publication, where a later update takes a new version instead of
+    /// conflicting with a saved one. A value left by an ended replay task keeps discards busy
+    /// until a replay of this instance publishes or the region is reopened.
+    replay_publication_uncertain: AtomicBool,
+    /// Optional region hook for observing manifest mutations.
+    hook: Option<RegionHookRef>,
+    /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
+    pub(super) stopped: CancellationToken,
+    /// Notifications that the region became writable sent to its worker.
+    #[cfg(test)]
+    pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
 }
 
-/// Performs a manifest write under a caller-held write lock and returns a
-/// [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after
-/// dropping the lock. It is the checked entry of the shared write
-/// `write_locked`, which a replay of pending tails calls without the check;
-/// the end of staging commits through [`commit_staged_locked`] instead.
-///
-/// Fails an update that is not staged while the region [awaits its Leader
-/// lease](RegionStateControl::awaits_leader_lease) and is not downgrading. Does not
-/// validate state or edit applicability — the caller must do so while still
-/// holding the lock (see `update_manifest_with_state_check` and
-/// `MitoRegion::persist_backfilled_metadata_locked`).
-pub(crate) async fn update_locked(
-    ctx: &RegionContext,
-    manager: &mut RegionManifestManager,
-    action_list: RegionMetaActionList,
-    target: ManifestTarget,
-) -> Result<PendingManifestHook> {
-    if target == ManifestTarget::Committed {
-        ctx.state_control.ensure_leader_lease_or_downgrading()?;
-    }
-    ctx.write_locked(manager, action_list, target).await
-}
-
-/// Commits the staged actions of `manager` as one version under a caller-held write lock.
-/// Returns a [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after dropping
-/// the lock, and the committed actions.
-pub(crate) async fn commit_staged_locked(
-    ctx: &RegionContext,
-    manager: &mut RegionManifestManager,
-) -> Result<(PendingManifestHook, RegionMetaActionList)> {
-    let region_id = manager.manifest().metadata.region_id;
-    let (version, committed) = ctx
-        .commit_locked(manager, async |manager| {
-            manager
-                .commit_staged(|| ctx.state_control.must_verify_commit())
-                .await
-        })
-        .await?;
-    let actions_for_hook = ctx.hook.as_ref().map(|_| committed.clone());
-
-    let pending = PendingManifestHook::new(
-        region_id,
-        actions_for_hook,
-        version,
-        ctx.hook.clone(),
-        false,
-    );
-    Ok((pending, committed))
-}
+pub(crate) type RegionContextRef = Arc<RegionContext>;
 
 impl RegionContext {
     pub(crate) fn new(
@@ -187,9 +137,82 @@ impl RegionContext {
         self.manager.write().await.stop().await;
     }
 
-    /// Observes the region lifetime without retaining the region or registering a child.
-    pub(crate) fn stop_token(&self) -> RegionStopToken {
-        RegionStopToken(self.stopped.clone())
+    /// Commits the catchup of a region whose manifest is published conditionally as
+    /// [RegionContext::commit_catchup] does, with `edit` and under the caller's manifest write lock. The
+    /// caller decides whether the region's worker applies `edit` to the region's version.
+    pub(super) async fn commit_catchup_locked(
+        &self,
+        manager: &mut RegionManifestManager,
+        edit: RegionEdit,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<PendingManifestHook> {
+        let region_id = manager.manifest().metadata.region_id;
+        self.state_control.ensure_can_commit_catchup()?;
+        // The migration may have rolled back since the caller of the catchup gave up.
+        ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
+        let action_list_for_hook = self.hook.as_ref().map(|_| action_list.clone());
+        let version = manager
+            .update_with_verification(action_list, ManifestTarget::Committed, false, || true)
+            .await?;
+        let pending = PendingManifestHook::new(
+            region_id,
+            action_list_for_hook,
+            version,
+            self.hook.clone(),
+            false,
+        );
+        Ok(pending)
+    }
+
+    /// Performs a manifest write under a caller-held write lock and returns a
+    /// [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after
+    /// dropping the lock. It is the checked entry of the shared write
+    /// `write_locked`, which a replay of pending tails calls without the check;
+    /// the end of staging commits through [`Self::commit_staged_locked`] instead.
+    ///
+    /// Fails an update that is not staged while the region [awaits its Leader
+    /// lease](RegionStateControl::awaits_leader_lease) and is not downgrading. Does not
+    /// validate state or edit applicability — the caller must do so while still
+    /// holding the lock (see `update_manifest_with_state_check` and
+    /// `MitoRegion::persist_backfilled_metadata_locked`).
+    pub(super) async fn update_locked(
+        &self,
+        manager: &mut RegionManifestManager,
+        action_list: RegionMetaActionList,
+        target: ManifestTarget,
+    ) -> Result<PendingManifestHook> {
+        if target == ManifestTarget::Committed {
+            self.state_control.ensure_leader_lease_or_downgrading()?;
+        }
+        self.write_locked(manager, action_list, target).await
+    }
+
+    /// Commits the staged actions of `manager` as one version under a caller-held write lock.
+    /// Returns a [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after dropping
+    /// the lock, and the committed actions.
+    pub(super) async fn commit_staged_locked(
+        &self,
+        manager: &mut RegionManifestManager,
+    ) -> Result<(PendingManifestHook, RegionMetaActionList)> {
+        let region_id = manager.manifest().metadata.region_id;
+        let (version, committed) = self
+            .commit_locked(manager, async |manager| {
+                manager
+                    .commit_staged(|| self.state_control.must_verify_commit())
+                    .await
+            })
+            .await?;
+        let actions_for_hook = self.hook.as_ref().map(|_| committed.clone());
+
+        let pending = PendingManifestHook::new(
+            region_id,
+            actions_for_hook,
+            version,
+            self.hook.clone(),
+            false,
+        );
+        Ok((pending, committed))
     }
 
     /// Cancelling an individual task must not stop the region.
@@ -203,7 +226,7 @@ impl RegionContext {
     }
 
     fn mark_stopped(&self) {
-        state_control::mark_stopped(&self.state_control);
+        self.state_control.mark_stopped();
         self.stopped.cancel();
     }
 
@@ -285,22 +308,6 @@ impl RegionContext {
     /// Returns the operation-specific publication entry points for this instance.
     pub(crate) fn manifest_writer(&self) -> ManifestWriter<'_> {
         ManifestWriter { ctx: self }
-    }
-}
-
-/// A read-only signal for tasks that outlive their reference to the region.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RegionStopToken(CancellationToken);
-
-impl RegionStopToken {
-    /// Returns whether the instance has begun stopping.
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-
-    /// Waits for shutdown to start, before the manifest manager necessarily stops.
-    pub(crate) async fn cancelled(&self) {
-        self.0.cancelled().await;
     }
 }
 
@@ -529,13 +536,10 @@ impl ManifestWriter<'_> {
         self.ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         RegionContext::validate_edit_actions(&manifest, &action_list)?;
-        let pending = match update_locked(
-            self.ctx,
-            &mut manager,
-            action_list,
-            ManifestTarget::Committed,
-        )
-        .await
+        let pending = match self
+            .ctx
+            .update_locked(&mut manager, action_list, ManifestTarget::Committed)
+            .await
         {
             Ok(pending) => pending,
             Err(err) => {
@@ -602,7 +606,11 @@ impl ManifestWriter<'_> {
         }
         let actions =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(publication.edit().clone()));
-        match update_locked(self.ctx, &mut manager, actions, ManifestTarget::Committed).await {
+        match self
+            .ctx
+            .update_locked(&mut manager, actions, ManifestTarget::Committed)
+            .await
+        {
             Ok(pending) => {
                 self.ctx.unlock_and_fire(manager, pending).await;
             }
@@ -796,7 +804,7 @@ impl RegionContext {
             ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
             return Ok(None);
         }
-        commit_catchup_locked(self, &mut manager, RegionEdit::default(), abandoned)
+        self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
             .await
             .map(Some)
     }
@@ -809,7 +817,8 @@ impl RegionContext {
     ) -> Result<PendingManifestHook> {
         let mut manager = self.manager.write().await;
         candidate.check(manager.manifest().metadata.region_id, &manager)?;
-        commit_catchup_locked(self, &mut manager, RegionEdit::default(), abandoned).await
+        self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
+            .await
     }
 
     async fn update_committed_action(
@@ -937,7 +946,9 @@ impl RegionContext {
         action_list: RegionMetaActionList,
         target: ManifestTarget,
     ) -> Result<ManifestVersion> {
-        let pending = update_locked(self, &mut manager, action_list, target).await?;
+        let pending = self
+            .update_locked(&mut manager, action_list, target)
+            .await?;
         Ok(self.unlock_and_fire(manager, pending).await)
     }
 
