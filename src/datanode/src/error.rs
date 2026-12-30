@@ -120,6 +120,13 @@ pub enum Error {
         source: Box<log_store::error::Error>,
     },
 
+    #[snafu(display("Invalid cache request: {}", reason))]
+    InvalidCacheRequest {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid query context: {}", reason))]
     InvalidQueryContext {
         reason: String,
@@ -461,7 +468,8 @@ impl ErrorExt for Error {
 
             DecodeLogicalPlan { source, .. } => source.status_code(),
 
-            InvalidQueryContext { .. }
+            InvalidCacheRequest { .. }
+            | InvalidQueryContext { .. }
             | MissingNodeId { .. }
             | MissingRequiredField { .. }
             | RegionEngineNotFound { .. }
