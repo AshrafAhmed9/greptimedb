@@ -2023,14 +2023,8 @@ impl SeriesIndexTask {
             if !self.resources.state.is_running() {
                 break;
             }
-            {
-                // Skip other formats without allocating a manual request error on every tick.
-                let version = region.version();
-                if version.options.sst_format != Some(FormatType::Narthex)
-                    || Self::check_maintenance(&region, &version).is_err()
-                {
-                    continue;
-                }
+            if Self::check_maintenance(&region, &region.version()).is_err() {
+                continue;
             }
             let region_id = region.region_id;
             let ttl = self.region_ttl(&region).await;
