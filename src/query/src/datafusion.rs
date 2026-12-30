@@ -2677,6 +2677,23 @@ mod tests {
             unimplemented!("unexpected delete")
         }
 
+        async fn warmup_table(
+            &self,
+            _table_name: table::table_name::TableName,
+            _range: Option<common_time::range::TimestampRange>,
+            _ctx: session::context::QueryContextRef,
+        ) -> common_query::error::Result<common_base::AffectedRows> {
+            unimplemented!("unexpected warmup_table")
+        }
+
+        async fn clear_cache(
+            &self,
+            _target: store_api::cache_inspect::CacheTarget,
+            _ctx: session::context::QueryContextRef,
+        ) -> common_query::error::Result<common_base::AffectedRows> {
+            unimplemented!("unexpected clear_cache")
+        }
+
         async fn flush(
             &self,
             _request: table::requests::FlushTableRequest,

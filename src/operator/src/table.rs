@@ -75,6 +75,31 @@ impl TableMutationHandler for TableMutationOperator {
             .context(query_error::TableMutationSnafu)
     }
 
+    async fn warmup_table(
+        &self,
+        table_name: TableName,
+        range: Option<common_time::range::TimestampRange>,
+        ctx: QueryContextRef,
+    ) -> QueryResult<AffectedRows> {
+        self.requester
+            .handle_warmup_table(table_name, range, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(query_error::TableMutationSnafu)
+    }
+
+    async fn clear_cache(
+        &self,
+        target: store_api::cache_inspect::CacheTarget,
+        ctx: QueryContextRef,
+    ) -> QueryResult<AffectedRows> {
+        self.requester
+            .handle_clear_cache(target, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(query_error::TableMutationSnafu)
+    }
+
     async fn flush(
         &self,
         request: FlushTableRequest,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod build_index_table;
+mod cache;
 mod cancel_region_compaction;
 mod discard_pending_tails;
 mod discard_unflushed_data;
@@ -67,6 +68,8 @@ impl AdminFunction {
 
     /// Register functions that must only be resolved by an ADMIN statement.
     pub fn register_admin_only(registry: &FunctionRegistry) {
+        registry.register(cache::WarmupTableFunction::factory());
+        registry.register(cache::ClearCacheFunction::factory());
         registry.register(DiscardUnflushedDataFunction::factory());
         registry.register(DiscardPendingTailsFunction::factory());
         #[cfg(feature = "enterprise")]
