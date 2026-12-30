@@ -42,7 +42,7 @@ impl std::fmt::Debug for RegionState {
 
 /// The mode an idle leader occupies or a temporary operation returns to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaderMode {
+enum LeaderMode {
     Normal,
     Staging,
     Downgrading,
@@ -94,8 +94,13 @@ impl LeaderState {
         Self::STAGING.with_operation(RegionOperation::EndStaging);
 
     /// Returns the underlying leader mode.
-    pub(crate) fn mode(self) -> LeaderMode {
+    fn mode(self) -> LeaderMode {
         self.mode
+    }
+
+    /// Both publication and completion must use the mode captured at edit admission.
+    pub(crate) fn is_staged_edit(self) -> bool {
+        self == Self::EDITING_IN_STAGING
     }
 
     /// Returns the exclusive worker operation, if present.
@@ -412,7 +417,8 @@ impl RegionState {
 
     /// Returns whether an edit belongs to the staging session.
     pub(crate) fn is_staged_edit(self) -> bool {
-        self == Self::Leader(LeaderState::EDITING_IN_STAGING)
+        self.into_leader_state()
+            .is_some_and(LeaderState::is_staged_edit)
     }
 
     /// Ordinary edits keep the committed schema and frozen memtables valid.

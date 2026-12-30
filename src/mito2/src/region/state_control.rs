@@ -1102,7 +1102,7 @@ mod tests {
             let source = RegionState::Leader(idle);
             state_control.store_state_for_test(source);
             let active = begin(&state_control).unwrap();
-            assert_eq!(idle.mode(), active.mode());
+            assert_eq!(Some(idle), active.resume());
             assert_eq!(Some(operation), active.operation());
             assert_eq!(RegionState::Leader(active), state_control.current_state());
 

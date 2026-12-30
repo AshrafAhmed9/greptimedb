@@ -2314,7 +2314,8 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
     // A stale precondition is terminal for the remote unit, not for the region.
     // Its error would be classified as ambiguous if it came from the commit.
     let stale = ctx
-        .update_manifest_for_remote_compaction(edit(), |_, _| {
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| {
             crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
         })
         .await
@@ -2324,7 +2325,8 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
 
     armed.store(true, Ordering::SeqCst);
     let error = ctx
-        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| Ok(()))
         .await
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
@@ -2345,7 +2347,8 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         assert_eq!(action(), RegionMetaActionList::decode(bytes).unwrap());
     }
     let sibling = ctx
-        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+        .manifest_writer()
+        .remote_compaction(edit(), |_, _| Ok(()))
         .await;
     assert_eq!(ambiguous, sibling.is_err());
     engine.stop().await.unwrap();

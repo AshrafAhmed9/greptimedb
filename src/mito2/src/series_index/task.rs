@@ -2499,7 +2499,8 @@ async fn publish_series_index_edit(
     let region_id = region.region_id;
     let result = region
         .region_ctx
-        .publish_series_indexes(&publication, || resources.regions.is_registered(region))
+        .manifest_writer()
+        .series_indexes(&publication, || resources.regions.is_registered(region))
         .await;
     let result = match result {
         Ok(()) => Ok(()),
@@ -4302,7 +4303,8 @@ mod tests {
         };
         let result = region
             .region_ctx
-            .publish_series_indexes(&publication, || true)
+            .manifest_writer()
+            .series_indexes(&publication, || true)
             .await;
         assert!(matches!(
             result,
@@ -4315,7 +4317,8 @@ mod tests {
         assert_eq!(RequestCancelResult::CancelIssued, task.request_cancel());
         let result = region
             .region_ctx
-            .publish_series_indexes(&publication, || true)
+            .manifest_writer()
+            .series_indexes(&publication, || true)
             .await;
         assert!(matches!(
             result,
@@ -4371,7 +4374,8 @@ mod tests {
         };
         let result = region
             .region_ctx
-            .publish_series_indexes(&publication, || true)
+            .manifest_writer()
+            .series_indexes(&publication, || true)
             .await;
         assert!(matches!(
             result,
@@ -4421,7 +4425,8 @@ mod tests {
         };
         let result = region
             .region_ctx
-            .publish_series_indexes(
+            .manifest_writer()
+            .series_indexes(
                 &SeriesIndexPublication {
                     edit,
                     truncated,

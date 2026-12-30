@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common_telemetry::{error, info, warn};
 use snafu::ensure;
 use store_api::ManifestVersion;
+use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::{RegionId, SequenceNumber};
 use tokio::sync::{RwLock, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
@@ -32,17 +33,18 @@ use crate::error::{
     RegionTruncatedSnafu, Result, SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu,
     UpdateManifestSnafu,
 };
+use crate::flush::FlushReason;
 use crate::lease::NodeLease;
 use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
-    RegionTruncate, TruncateKind,
+    RegionPartitionExprChange, RegionTruncate, TruncateKind,
 };
 use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::region::state::Publication;
 use crate::region::state_control::{self, RegionStateControl};
 use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderMode, LeaderState,
-    RegionContext, RegionOperation, RegionState, TailPublication, TailsEditor,
+    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionContext,
+    RegionOperation, RegionState, TailPublication,
 };
 use crate::series_index::SeriesIndexPublication;
 use crate::sst::file::{FileMeta, FileTimeRange, RegionFileId};
@@ -237,107 +239,6 @@ impl RegionContext {
         Ok(true)
     }
 
-    /// Selects the destination from the state acquired by [RegionStateControl::begin_edit]. The region
-    /// can change role while the edit waits for the manifest lock.
-    pub(crate) async fn update_manifest_for_edit(
-        &self,
-        editing: LeaderState,
-        actions: RegionMetaActionList,
-    ) -> Result<ManifestVersion> {
-        debug_assert_eq!(editing.operation(), Some(RegionOperation::Edit));
-        let target = if editing.mode() == LeaderMode::Staging {
-            ManifestTarget::Staged
-        } else {
-            ManifestTarget::Committed
-        };
-        let result = self.update_manifest(editing, actions, target).await;
-        if let Err(error) = &result
-            && error.may_have_persisted_manifest_update()
-        {
-            // Recover the file list before accepting another edit after an uncertain write.
-            self.manager.write().await.stop().await;
-        }
-        result
-    }
-
-    /// The partition change is staged before the region enters staging mode.
-    pub(crate) async fn update_manifest_for_enter_staging(
-        &self,
-        actions: RegionMetaActionList,
-    ) -> Result<ManifestVersion> {
-        self.update_manifest(
-            LeaderState::ENTERING_STAGING,
-            actions,
-            ManifestTarget::Staged,
-        )
-        .await
-    }
-
-    /// Publishes a flush against the leader mode required by its reason.
-    pub(crate) async fn update_manifest_for_flush(
-        &self,
-        reason: crate::flush::FlushReason,
-        actions: RegionMetaActionList,
-    ) -> Result<ManifestVersion> {
-        let publication = if reason == crate::flush::FlushReason::Downgrading {
-            Publication::Operation(LeaderState::DOWNGRADING)
-        } else {
-            Publication::Flush
-        };
-        self.update_manifest_with_state_check(
-            actions,
-            ManifestTarget::Committed,
-            false,
-            |state, id| state.validate_publication(id, publication),
-        )
-        .await
-    }
-
-    /// Publishes files copied into a normal leader.
-    pub(crate) async fn update_manifest_for_copy(
-        &self,
-        edit: RegionEdit,
-    ) -> Result<ManifestVersion> {
-        self.update_committed_action(LeaderState::NORMAL, RegionMetaAction::Edit(edit))
-            .await
-    }
-
-    /// Publishes a schema change during Alter.
-    pub(crate) async fn update_manifest_for_alter(&self, change: RegionChange) -> Result<()> {
-        self.update_committed_action(LeaderState::ALTERING, RegionMetaAction::Change(change))
-            .await
-            .map(|_| ())
-    }
-
-    /// Publishes a truncate that does not retire series indexes separately.
-    pub(crate) async fn update_manifest_for_truncate(
-        &self,
-        truncate: RegionTruncate,
-    ) -> Result<()> {
-        self.update_committed_action(
-            LeaderState::TRUNCATING,
-            RegionMetaAction::Truncate(truncate),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// DiscardUnflushed owns the same operation as truncate but only advances the WAL frontier.
-    pub(crate) async fn update_manifest_for_discard_unflushed(
-        &self,
-        discarded_entry_id: EntryId,
-        discarded_sequence: SequenceNumber,
-    ) -> Result<()> {
-        let edit = RegionEdit {
-            flushed_entry_id: Some(discarded_entry_id),
-            flushed_sequence: Some(discarded_sequence),
-            ..Default::default()
-        };
-        self.update_committed_action(LeaderState::TRUNCATING, RegionMetaAction::Edit(edit))
-            .await
-            .map(|_| ())
-    }
-
     /// Seeds committed manifest contents in tests without starting a worker operation.
     #[cfg(test)]
     pub(crate) async fn update_committed(
@@ -349,107 +250,7 @@ impl RegionContext {
             .await
     }
 
-    /// Retires unused indexes in the same manifest version as the sample range truncate.
-    pub(crate) async fn update_manifest_for_partial_truncate(
-        &self,
-        truncate: RegionTruncate,
-        ranges: &[FileTimeRange],
-    ) -> Result<Vec<RegionFileId>> {
-        let manager = self.manager.write().await;
-        let manifest = manager.manifest();
-        let region_id = truncate.region_id;
-        self.state_control
-            .current_state()
-            .validate_publication(region_id, Publication::Operation(LeaderState::TRUNCATING))?;
-        let TruncateKind::Partial { files_to_remove } = &truncate.kind else {
-            return UnexpectedSnafu {
-                reason: "expected a partial truncate",
-            }
-            .fail();
-        };
-        let indexes = manifest.series_indexes_to_retire(files_to_remove, ranges);
-        if files_to_remove.is_empty() && indexes.is_empty() {
-            return Ok(indexes);
-        }
-        let timestamp_ms = truncate.timestamp_ms;
-        let mut actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate));
-        if !indexes.is_empty() {
-            actions.actions.push(RegionMetaAction::Edit(RegionEdit {
-                series_indexes_to_remove: indexes.clone(),
-                timestamp_ms,
-                ..Default::default()
-            }));
-        }
-        self.update_and_fire(manager, actions, ManifestTarget::Committed)
-            .await?;
-        Ok(indexes)
-    }
-
-    /// Updates the manifest for compaction.
-    ///
-    /// Compaction may finish while a direct external region edit is in the transient
-    /// `Editing` state. Direct external edits can remove files both when followers
-    /// apply sync-region metadata and when a writable leader performs a direct edit
-    /// such as `edit_region()`. Allowing compaction to publish in `Editing` is still
-    /// safe because publication happens under the manifest write lock and compaction
-    /// rechecks that its input files are still valid before committing.
-    ///
-    /// This intentionally writes to the committed manifest.
-    /// Entering staging cancels or waits for active compactions before switching the
-    /// region to `Staging`, so a compaction that started before staging still finishes
-    /// against the normal manifest. Even if a manual compaction is requested while the
-    /// region is already staging, compaction only sees SSTs in the normal visible
-    /// region version; SSTs from staging manifests are not applied to region version
-    /// control until staging exits successfully.
-    pub(crate) async fn update_manifest_for_compaction(
-        &self,
-        action_list: RegionMetaActionList,
-    ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(
-            action_list,
-            ManifestTarget::Committed,
-            false,
-            Self::check_compaction_state,
-        )
-        .await
-    }
-
-    /// Checks the proposal against the current manifest under the same write lock as
-    /// the ordinary edit checks and commit. Disjoint edits need not share a version.
-    ///
-    /// `check` may replace the edit's file metadata with the current manifest
-    /// entries, so a publication can record the inputs it removes without trusting
-    /// pick-time metadata (for example, index metadata updated since the pick).
-    pub(crate) async fn update_manifest_for_remote_compaction(
-        &self,
-        mut edit: RegionEdit,
-        check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
-    ) -> Result<(RegionEdit, ManifestVersion)> {
-        let mut manager = self.manager.write().await;
-        let manifest = self.remote_compaction_manifest(&manager)?;
-        check(&manifest, &mut edit)?;
-        self.intern_edit_partition_exprs(&mut edit);
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        Self::validate_edit_actions(&manifest, &action_list)?;
-        let pending =
-            match update_locked(self, &mut manager, action_list, ManifestTarget::Committed).await {
-                Ok(pending) => pending,
-                Err(err) => {
-                    // Legacy storage allocates a version before saving the delta. If it
-                    // landed but its reply was lost, the next writer could checkpoint a
-                    // view missing this edit. A conditional conflict already fenced us.
-                    if !manager.is_stopped() && err.may_have_persisted_manifest_update() {
-                        self.fence_for_reload_locked(&mut manager, manifest.metadata.region_id)
-                            .await;
-                    }
-                    return Err(err);
-                }
-            };
-        let version = self.unlock_and_fire(manager, pending).await;
-        Ok((edit, version))
-    }
-
-    /// Claim the inputs under the same lock as the pre-hook state check.
+    /// Claims the inputs under the same lock as the pre-hook state check.
     pub(crate) async fn claim_remote_compaction(
         &self,
         claim: impl FnOnce(&RegionManifest) -> Result<()>,
@@ -481,6 +282,278 @@ impl RegionContext {
         Ok(manifest)
     }
 
+    /// Returns the operation-specific publication entry points for this instance.
+    pub(crate) fn manifest_writer(&self) -> ManifestWriter<'_> {
+        ManifestWriter { ctx: self }
+    }
+}
+
+/// A read-only signal for tasks that outlive their reference to the region.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionStopToken(CancellationToken);
+
+impl RegionStopToken {
+    /// Returns whether the instance has begun stopping.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Waits for shutdown to start, before the manifest manager necessarily stops.
+    pub(crate) async fn cancelled(&self) {
+        self.0.cancelled().await;
+    }
+}
+
+/// Who publishes an edit of the pending tails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailsEditor {
+    /// A tail replay, which commits its own uncertain update again.
+    Replay,
+    /// A discard of one node's tails.
+    Discard,
+}
+
+/// Publishes one operation against the region instance. Each operation acquires
+/// the manifest lock and checks its own admission rules at commit time.
+pub(crate) struct ManifestWriter<'a> {
+    ctx: &'a RegionContext,
+}
+
+impl ManifestWriter<'_> {
+    /// Selects the destination from the state acquired by [RegionStateControl::begin_edit]. The region
+    /// can change role while the edit waits for the manifest lock.
+    pub(crate) async fn edit(
+        self,
+        editing: LeaderState,
+        edit: RegionEdit,
+    ) -> Result<ManifestVersion> {
+        debug_assert_eq!(editing.operation(), Some(RegionOperation::Edit));
+        let target = if editing.is_staged_edit() {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        let result = self
+            .ctx
+            .update_manifest(
+                editing,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit)),
+                target,
+            )
+            .await;
+        if let Err(error) = &result
+            && error.may_have_persisted_manifest_update()
+        {
+            // Recover the file list before accepting another edit after an uncertain write.
+            self.ctx.manager.write().await.stop().await;
+        }
+        result
+    }
+
+    /// Clears the previous session before publishing the partition change. Rejecting all
+    /// writes needs only the in-memory directive.
+    pub(crate) async fn enter_staging(self, directive: &StagingPartitionDirective) -> Result<()> {
+        let result = self.prepare_staging(directive).await;
+        if result.is_err() {
+            self.ctx.manager.write().await.unset_staging_manifest();
+        }
+        result
+    }
+
+    async fn prepare_staging(&self, directive: &StagingPartitionDirective) -> Result<()> {
+        // Entering staging blocks new checkpoints. Wait for earlier cleanup before remap.
+        {
+            let mut manager = self.ctx.manager.write().await;
+            manager.cancel_pending_checkpoint().await;
+            manager.clear_staging_manifest_and_dir().await?;
+        }
+        let StagingPartitionDirective::UpdatePartitionExpr(expr) = directive else {
+            return Ok(());
+        };
+        let change = RegionPartitionExprChange {
+            partition_expr: Some(expr.clone()),
+        };
+        self.ctx
+            .update_manifest(
+                LeaderState::ENTERING_STAGING,
+                RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change)),
+                ManifestTarget::Staged,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Publishes a flush against the leader mode required by its reason.
+    pub(crate) async fn flush(
+        self,
+        reason: FlushReason,
+        edit: RegionEdit,
+    ) -> Result<ManifestVersion> {
+        let publication = if reason == FlushReason::Downgrading {
+            Publication::Operation(LeaderState::DOWNGRADING)
+        } else {
+            Publication::Flush
+        };
+        self.ctx
+            .update_manifest_with_state_check(
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit)),
+                ManifestTarget::Committed,
+                false,
+                |state, id| state.validate_publication(id, publication),
+            )
+            .await
+    }
+
+    /// Publishes files copied into a normal leader.
+    pub(crate) async fn copy(self, edit: RegionEdit) -> Result<ManifestVersion> {
+        self.ctx
+            .update_committed_action(LeaderState::NORMAL, RegionMetaAction::Edit(edit))
+            .await
+    }
+
+    /// Publishes a schema change during Alter.
+    pub(crate) async fn alter(self, change: RegionChange) -> Result<()> {
+        self.ctx
+            .update_committed_action(LeaderState::ALTERING, RegionMetaAction::Change(change))
+            .await
+            .map(|_| ())
+    }
+
+    /// Publishes a truncate that does not retire series indexes separately.
+    pub(crate) async fn truncate(self, truncate: RegionTruncate) -> Result<()> {
+        self.ctx
+            .update_committed_action(
+                LeaderState::TRUNCATING,
+                RegionMetaAction::Truncate(truncate),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// DiscardUnflushed owns the same operation as truncate but only advances the WAL frontier.
+    pub(crate) async fn discard_unflushed(
+        self,
+        discarded_entry_id: EntryId,
+        discarded_sequence: SequenceNumber,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            flushed_entry_id: Some(discarded_entry_id),
+            flushed_sequence: Some(discarded_sequence),
+            ..Default::default()
+        };
+        self.ctx
+            .update_committed_action(LeaderState::TRUNCATING, RegionMetaAction::Edit(edit))
+            .await
+            .map(|_| ())
+    }
+
+    /// Retires unused indexes in the same manifest version as the sample range truncate.
+    pub(crate) async fn partial_truncate(
+        self,
+        truncate: RegionTruncate,
+        ranges: &[FileTimeRange],
+    ) -> Result<Vec<RegionFileId>> {
+        let manager = self.ctx.manager.write().await;
+        let manifest = manager.manifest();
+        let region_id = truncate.region_id;
+        self.ctx
+            .state_control
+            .current_state()
+            .validate_publication(region_id, Publication::Operation(LeaderState::TRUNCATING))?;
+        let TruncateKind::Partial { files_to_remove } = &truncate.kind else {
+            return UnexpectedSnafu {
+                reason: "expected a partial truncate",
+            }
+            .fail();
+        };
+        let indexes = manifest.series_indexes_to_retire(files_to_remove, ranges);
+        if files_to_remove.is_empty() && indexes.is_empty() {
+            return Ok(indexes);
+        }
+        let timestamp_ms = truncate.timestamp_ms;
+        let mut actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate));
+        if !indexes.is_empty() {
+            actions.actions.push(RegionMetaAction::Edit(RegionEdit {
+                series_indexes_to_remove: indexes.clone(),
+                timestamp_ms,
+                ..Default::default()
+            }));
+        }
+        self.ctx
+            .update_and_fire(manager, actions, ManifestTarget::Committed)
+            .await?;
+        Ok(indexes)
+    }
+
+    /// Updates the manifest for compaction.
+    ///
+    /// Compaction may finish while a direct external region edit is in the transient
+    /// `Editing` state. Direct external edits can remove files both when followers
+    /// apply sync-region metadata and when a writable leader performs a direct edit
+    /// such as `edit_region()`. Allowing compaction to publish in `Editing` is still
+    /// safe because publication happens under the manifest write lock and compaction
+    /// rechecks that its input files are still valid before committing.
+    ///
+    /// This intentionally writes to the committed manifest.
+    /// Entering staging cancels or waits for active compactions before switching the
+    /// region to `Staging`, so a compaction that started before staging still finishes
+    /// against the normal manifest. Even if a manual compaction is requested while the
+    /// region is already staging, compaction only sees SSTs in the normal visible
+    /// region version; SSTs from staging manifests are not applied to region version
+    /// control until staging exits successfully.
+    pub(crate) async fn compaction(self, edit: RegionEdit) -> Result<ManifestVersion> {
+        self.ctx
+            .update_manifest_with_state_check(
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit)),
+                ManifestTarget::Committed,
+                false,
+                Self::check_compaction_state,
+            )
+            .await
+    }
+
+    /// Checks the proposal against the current manifest under the same write lock as
+    /// the ordinary edit checks and commit. Disjoint edits need not share a version.
+    ///
+    /// `check` may replace the edit's file metadata with the current manifest
+    /// entries, so a publication can record the inputs it removes without trusting
+    /// pick-time metadata (for example, index metadata updated since the pick).
+    pub(crate) async fn remote_compaction(
+        self,
+        mut edit: RegionEdit,
+        check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
+    ) -> Result<(RegionEdit, ManifestVersion)> {
+        let mut manager = self.ctx.manager.write().await;
+        let manifest = self.ctx.remote_compaction_manifest(&manager)?;
+        check(&manifest, &mut edit)?;
+        self.ctx.intern_edit_partition_exprs(&mut edit);
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        RegionContext::validate_edit_actions(&manifest, &action_list)?;
+        let pending = match update_locked(
+            self.ctx,
+            &mut manager,
+            action_list,
+            ManifestTarget::Committed,
+        )
+        .await
+        {
+            Ok(pending) => pending,
+            Err(err) => {
+                // Legacy storage allocates a version before saving the delta. If it
+                // landed but its reply was lost, the next writer could checkpoint a
+                // view missing this edit. A conditional conflict already fenced us.
+                if !manager.is_stopped() && err.may_have_persisted_manifest_update() {
+                    self.ctx
+                        .fence_for_reload_locked(&mut manager, manifest.metadata.region_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        let version = self.ctx.unlock_and_fire(manager, pending).await;
+        Ok((edit, version))
+    }
+
     fn check_compaction_state(state: RegionState, region_id: RegionId) -> Result<()> {
         ensure!(
             state.can_publish_compaction(),
@@ -495,15 +568,15 @@ impl RegionContext {
     /// the checks below and the commit share the manifest write lock, so a publication
     /// whose inputs are still current commits regardless of an `Editing` state left by
     /// an unrelated edit. Staged edits publish to a different manifest and are rejected.
-    pub(crate) async fn publish_series_indexes(
-        &self,
+    pub(crate) async fn series_indexes(
+        self,
         publication: &SeriesIndexPublication<'_>,
         is_registered: impl FnOnce() -> bool,
     ) -> std::result::Result<(), SeriesIndexPublishFailure> {
         let mut manager = tokio::select! {
             biased;
             error = publication.cancelled_or_expired() => return Err(SeriesIndexPublishFailure::Rejected(error)),
-            guard = self.manager.write() => guard,
+            guard = self.ctx.manager.write() => guard,
         };
         let region_id = publication.region_id();
         let manifest = manager.manifest();
@@ -516,7 +589,7 @@ impl RegionContext {
                 }
             );
             ensure!(
-                self.state().is_normal_or_editing(),
+                self.ctx.state().is_normal_or_editing(),
                 SeriesIndexPublicationRejectedSnafu {
                     region_id,
                     reason: "region state blocks maintenance"
@@ -529,9 +602,9 @@ impl RegionContext {
         }
         let actions =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(publication.edit().clone()));
-        match update_locked(self, &mut manager, actions, ManifestTarget::Committed).await {
+        match update_locked(self.ctx, &mut manager, actions, ManifestTarget::Committed).await {
             Ok(pending) => {
-                self.unlock_and_fire(manager, pending).await;
+                self.ctx.unlock_and_fire(manager, pending).await;
             }
             Err(error) => {
                 if error.may_have_persisted_manifest_update() {
@@ -548,14 +621,14 @@ impl RegionContext {
     /// The source SST and schema-generation checks share the manifest write lock
     /// with the update, so a concurrent compaction, schema change, or another
     /// index build cannot commit between them.
-    pub(crate) async fn update_manifest_for_index(
-        &self,
+    pub(crate) async fn index(
+        self,
         source: &IndexBuildSource,
         updated: FileMeta,
     ) -> Result<IndexPublication> {
-        let manager = self.manager.write().await;
+        let manager = self.ctx.manager.write().await;
         let manifest = manager.manifest();
-        let current_state = self.state();
+        let current_state = self.ctx.state();
         if manager.is_stopped() {
             return Ok(IndexPublication::Stale(
                 IndexPublicationStale::SourceChanged,
@@ -586,6 +659,7 @@ impl RegionContext {
         };
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let manifest_version = self
+            .ctx
             .update_and_fire(manager, action_list, ManifestTarget::Committed)
             .await?;
 
@@ -593,6 +667,24 @@ impl RegionContext {
             manifest_version,
             file_meta: committed,
         })
+    }
+
+    /// A replay may commit while the region waits for its leader lease.
+    pub(crate) async fn replay_tails(
+        self,
+        expected: &[PendingTail],
+        edit: RegionEdit,
+    ) -> Result<TailPublication> {
+        self.tails(expected, edit, TailsEditor::Replay).await
+    }
+
+    /// Discard requires the ordinary commit lease.
+    pub(crate) async fn discard_tails(
+        self,
+        expected: &[PendingTail],
+        edit: RegionEdit,
+    ) -> Result<TailPublication> {
+        self.tails(expected, edit, TailsEditor::Discard).await
     }
 
     /// Publishes an edit of the pending tails `expected` by `editor`, if the region is still a
@@ -604,29 +696,34 @@ impl RegionContext {
     /// attempt that fails without saving anything keeps the uncertainty of the attempts before
     /// it. With conditional publication the next update reuses the version of an uncertain
     /// one, so a discard over a saved update conflicts and the region reloads instead.
-    pub(crate) async fn update_manifest_for_tails(
-        &self,
+    async fn tails(
+        self,
         expected: &[PendingTail],
-        action_list: RegionMetaActionList,
+        edit: RegionEdit,
         editor: TailsEditor,
     ) -> Result<TailPublication> {
-        let mut manager = self.manager.write().await;
-        if let Some(blocker) = self.state().tail_publication_blocker() {
+        let mut manager = self.ctx.manager.write().await;
+        if let Some(blocker) = self.ctx.state().tail_publication_blocker() {
             return Ok(blocker);
         }
         if manager.manifest().pending_tails != expected {
             return Ok(TailPublication::Stale);
         }
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let tracks_uncertainty = !manager.is_conditional_publication();
         let was_uncertain = match editor {
             // Set under the lock before the write, so no discard commits between a saved write
             // and its error.
             TailsEditor::Replay if tracks_uncertainty => self
+                .ctx
                 .replay_publication_uncertain
                 .swap(true, Ordering::Relaxed),
             TailsEditor::Discard
                 if tracks_uncertainty
-                    && self.replay_publication_uncertain.load(Ordering::Relaxed) =>
+                    && self
+                        .ctx
+                        .replay_publication_uncertain
+                        .load(Ordering::Relaxed) =>
             {
                 return Ok(TailPublication::Busy);
             }
@@ -636,25 +733,29 @@ impl RegionContext {
         let result = match editor {
             TailsEditor::Replay => {
                 match self
+                    .ctx
                     .write_locked(&mut manager, action_list, ManifestTarget::Committed)
                     .await
                 {
-                    Ok(pending) => Ok(self.unlock_and_fire(manager, pending).await),
+                    Ok(pending) => Ok(self.ctx.unlock_and_fire(manager, pending).await),
                     Err(e) => Err(e),
                 }
             }
             TailsEditor::Discard => {
-                self.update_and_fire(manager, action_list, ManifestTarget::Committed)
+                self.ctx
+                    .update_and_fire(manager, action_list, ManifestTarget::Committed)
                     .await
             }
         };
         if editor == TailsEditor::Replay && tracks_uncertainty {
             match &result {
                 Ok(_) => self
+                    .ctx
                     .replay_publication_uncertain
                     .store(false, Ordering::Relaxed),
                 // This attempt saved nothing, but an earlier one may have.
                 Err(e) if !e.may_have_persisted_manifest_update() => self
+                    .ctx
                     .replay_publication_uncertain
                     .store(was_uncertain, Ordering::Relaxed),
                 Err(_) => {}
@@ -662,7 +763,9 @@ impl RegionContext {
         }
         Ok(TailPublication::Committed(result?))
     }
+}
 
+impl RegionContext {
     /// Commits the empty edit a catchup makes before the region becomes writable, as the version
     /// after the manifest the region holds when it commits. A writer that committed other content
     /// at that version conflicts with it. Two catchups that start from the same manifest version
@@ -884,7 +987,7 @@ impl RegionContext {
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
         check_state(self.state(), manifest.metadata.region_id)?;
-        Self::validate_edit_actions(&manifest, &action_list)?;
+        RegionContext::validate_edit_actions(&manifest, &action_list)?;
         self.update_and_fire(manager, action_list, target).await
     }
 
@@ -943,21 +1046,5 @@ impl RegionContext {
         }
 
         Ok(())
-    }
-}
-
-/// A read-only signal for tasks that outlive their reference to the region.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RegionStopToken(CancellationToken);
-
-impl RegionStopToken {
-    /// Returns whether the instance has begun stopping.
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-
-    /// Waits for shutdown to start, before the manifest manager necessarily stops.
-    pub(crate) async fn cancelled(&self) {
-        self.0.cancelled().await;
     }
 }
