@@ -19,6 +19,7 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+mod inspect;
 mod local;
 pub(crate) mod manifest_cache;
 pub(crate) mod preload;
@@ -3578,6 +3579,23 @@ mod tests {
         let value = SstMetaLoadResult::new(cached.clone(), false, SstMetaResolution::default());
 
         assert_eq!(u32::MAX, decoded_meta_cache_weight(&key, &value));
+    }
+
+    #[tokio::test]
+    async fn test_cache_inspect_memory_invalidation() {
+        use store_api::cache_inspect::CacheTarget;
+
+        let cache = CacheManager::builder().vector_cache_size(4096).build();
+        let value = Value::Int64(10);
+        let vector: VectorRef = Arc::new(Int64Vector::from_slice([10, 10]));
+        let read = || cache.get_repeated_vector(&ConcreteDataType::int64_datatype(), &value);
+        for target in [CacheTarget::Vector, CacheTarget::Memory, CacheTarget::All] {
+            cache.put_repeated_vector(value.clone(), vector.clone());
+            cache.clear_cache(CacheTarget::Disk).await;
+            assert_eq!(read().unwrap(), vector);
+            cache.clear_cache(target).await;
+            assert!(read().is_none());
+        }
     }
 
     #[test]

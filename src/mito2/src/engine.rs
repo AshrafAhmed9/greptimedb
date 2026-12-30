@@ -32,6 +32,7 @@ mod bound_edit_toctou_test;
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
+mod cache_inspect;
 #[cfg(test)]
 mod catchup_test;
 #[cfg(test)]

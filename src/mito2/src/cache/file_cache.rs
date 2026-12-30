@@ -122,6 +122,9 @@ struct DownloadRequest<'a> {
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
+    /// Normal publishers proceed concurrently. Manual admission takes exclusive
+    /// access only for the final free-space check and insertion, never during download.
+    publication: tokio::sync::RwLock<()>,
     /// Bytes the entries of this index hold, reported while the instance is alive.
     bytes: Arc<AtomicU64>,
     /// Withdraws this instance's contribution when it is dropped.
@@ -139,6 +142,14 @@ impl std::fmt::Debug for FileCacheIndex {
 }
 
 impl FileCacheIndex {
+    fn stats(&self) -> common_cache::CacheStats {
+        common_cache::CacheStats {
+            capacity: self.cache.policy().max_capacity().unwrap_or_default() * self.bytes_per_unit,
+            used: self.bytes.load(Ordering::Relaxed),
+            entries: self.cache.entry_count(),
+        }
+    }
+
     fn can_fit(&self, size: u64, used_weight: u64) -> bool {
         let capacity = self.cache.policy().max_capacity().unwrap_or(0);
         capacity != 0
@@ -205,6 +216,7 @@ impl FileCacheInner {
     /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
+        let _publish = index.publication.read().await;
         index
             .insert(key, value, &self.local_store, self.ledger.as_ref())
             .await;
@@ -274,6 +286,7 @@ impl FileCacheInner {
                 }
                 continue;
             }
+            let _publish = index.publication.read().await;
             index
                 .insert(
                     key,
@@ -380,7 +393,33 @@ impl FileCacheInner {
         );
 
         let index_value = IndexValue::new(bytes_written);
-        self.put(index_key, index_value).await;
+        if pace.is_some_and(|p| p.manual) {
+            let index = self.index(file_type);
+            let _publish = index.publication.write().await;
+            index.cache.run_pending_tasks().await;
+            // A foreground fill may have consumed the space during the transfer.
+            if !index.can_fit(bytes_written, index.cache.weighted_size()) {
+                delete_cached_file(
+                    &self.local_store,
+                    index_key,
+                    index_value,
+                    self.ledger.as_ref(),
+                )
+                .await;
+                return Ok(());
+            }
+            index
+                .insert(
+                    index_key,
+                    index_value,
+                    &self.local_store,
+                    self.ledger.as_ref(),
+                )
+                .await;
+            index.cache.run_pending_tasks().await;
+        } else {
+            self.put(index_key, index_value).await;
+        }
         Ok(())
     }
 
@@ -498,6 +537,23 @@ pub(crate) struct FileCache {
 pub(crate) type FileCacheRef = Arc<FileCache>;
 
 impl FileCache {
+    pub(crate) async fn invalidate_all(&self, data: bool, index: bool) {
+        if data {
+            self.inner.parquet_index.cache.invalidate_all();
+        }
+        if index {
+            self.inner.puffin_index.cache.invalidate_all();
+        }
+        self.run_pending_tasks().await;
+    }
+
+    pub(crate) fn stats(&self) -> (common_cache::CacheStats, common_cache::CacheStats) {
+        (
+            self.inner.parquet_index.stats(),
+            self.inner.puffin_index.stats(),
+        )
+    }
+
     /// Splits the configured total capacity between parquet and puffin caches
     /// without exceeding the requested overall budget.
     fn split_cache_capacities(total_capacity: u64, index_percent: u8) -> (u64, u64) {
@@ -729,6 +785,7 @@ impl FileCache {
             builder = builder.time_to_idle(ttl);
         }
         FileCacheIndex {
+            publication: tokio::sync::RwLock::new(()),
             cache: builder.build(),
             bytes_per_unit,
             bytes,
@@ -1060,6 +1117,26 @@ impl FileCache {
     /// Checks whether the file fits on its own in the selected cache.
     pub(crate) fn can_retain(&self, key: IndexKey, size: u64) -> bool {
         self.inner.index(key.file_type).can_fit(size, 0)
+    }
+
+    /// All objects of a single artifact use the same budget. Charge each missing
+    /// part separately because each Moka weight rounds up independently.
+    pub(crate) fn can_warmup(&self, objects: &[crate::cache::preload::PreloadObject]) -> bool {
+        let Some(first) = objects.first() else {
+            return true;
+        };
+        let index = self.inner.index(first.index_key.file_type);
+        let mut used = index.cache.weighted_size();
+        for object in objects {
+            if self.contains_key(&object.index_key) {
+                continue;
+            }
+            if !index.can_fit(object.file_size, used) {
+                return false;
+            }
+            used += u64::from(disk_cache_weight(object.file_size, index.bytes_per_unit));
+        }
+        true
     }
 
     /// Checks whether a preload fits without evicting an existing entry.
@@ -1804,6 +1881,45 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(3));
         let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
         assert_eq!(data, cached.to_vec());
+    }
+
+    #[tokio::test]
+    async fn test_cache_inspect_warmup_rechecks_capacity_at_publication() {
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let local = create_temp_dir("");
+        let cache = FileCache::new(
+            new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize(20),
+            None,
+            None,
+            false,
+        );
+        let key = |id| {
+            IndexKey::new(
+                RegionId::new(1, 1),
+                FileId::from_bytes([id; 16]),
+                FileType::Parquet,
+            )
+        };
+        remote.write("candidate", vec![0; 6]).await.unwrap();
+        assert!(cache.can_preload(key(1), 6));
+        // Simulate an intervening foreground fill after selection and before publication.
+        cache.put(key(2), IndexValue::new(5)).await;
+        let mut permit = EditPreloadPermit::unthrottled_for_test();
+        permit.manual = true;
+        cache
+            .download_preload(key(1), "candidate", &remote, 6, Some(&permit))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&key(2)));
+        assert!(!cache.contains_key(&key(1)));
+        assert!(
+            !cache
+                .local_store()
+                .exists(&cache.cache_file_path(key(1)))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
