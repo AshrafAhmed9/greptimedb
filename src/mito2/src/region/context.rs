@@ -44,7 +44,7 @@ use crate::region::state::Publication;
 use crate::region::state_control::{self, RegionStateControl};
 use crate::region::{
     IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionContext,
-    RegionOperation, RegionState, TailPublication,
+    RegionOperation, RegionState, TailPublication, TailPublicationStale,
 };
 use crate::series_index::SeriesIndexPublication;
 use crate::sst::file::{FileMeta, FileTimeRange, RegionFileId};
@@ -707,7 +707,7 @@ impl ManifestWriter<'_> {
             return Ok(blocker);
         }
         if manager.manifest().pending_tails != expected {
-            return Ok(TailPublication::Stale);
+            return Ok(TailPublication::Stale(TailPublicationStale::TailsChanged));
         }
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let tracks_uncertainty = !manager.is_conditional_publication();
