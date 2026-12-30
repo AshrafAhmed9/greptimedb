@@ -288,8 +288,7 @@ impl RegionManifest {
         self.files.values().chain(self.series_indexes.values())
     }
 
-    /// Retire an index touched by a partial truncate only if no surviving sample
-    /// still overlaps it. Both inventories come from the same manifest snapshot.
+    /// Returns the indexes touched by a partial truncate that no surviving sample overlaps.
     pub(crate) fn series_indexes_to_retire(
         &self,
         files_to_remove: &[FileMeta],

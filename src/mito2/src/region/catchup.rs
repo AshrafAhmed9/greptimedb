@@ -30,8 +30,8 @@ use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionManifest, UptoKind, WalRecoveryEdit,
 };
 use crate::manifest::manager::RegionManifestManager;
-use crate::region::MitoRegion;
 use crate::region::opener::{check_wal_history, replay_memtable};
+use crate::region::{MitoRegion, context};
 use crate::sst::file::UncommittedSsts;
 use crate::tail_replay::{ReplayedSource, TailReplayTask, max_sequence};
 use crate::wal::entry_distributor::WalEntryReceiver;
@@ -287,10 +287,9 @@ pub(crate) async fn hand_over<S: LogStore>(
         Err(e) => return Err(discard(uncommitted, e).await),
     };
     region.region_ctx.intern_edit_partition_exprs(&mut edit);
-    let committed = region
-        .region_ctx
-        .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
-        .await;
+    let committed =
+        context::commit_catchup_locked(&region.region_ctx, &mut manager, edit.clone(), abandoned)
+            .await;
     drop(manager);
     if let Some(uncommitted) = uncommitted
         && let Err(e) = &committed

@@ -1058,10 +1058,13 @@ impl MitoRegion {
             append_mode: None,
         });
         let action_list = RegionMetaActionList::with_action(action);
-        match self
-            .region_ctx
-            .update_locked(manager, action_list, ManifestTarget::Committed)
-            .await
+        match context::update_locked(
+            &self.region_ctx,
+            manager,
+            action_list,
+            ManifestTarget::Committed,
+        )
+        .await
         {
             Ok(pending) => {
                 info!(
@@ -1641,7 +1644,7 @@ impl MitoRegion {
 
         self.state_control().ensure_leader_lease_or_downgrading()?;
         self.state_control().begin_staging_commit()?;
-        let mut result = self.region_ctx.commit_staged_locked(manager).await;
+        let mut result = context::commit_staged_locked(&self.region_ctx, manager).await;
         if let Ok((pending, committed)) = &mut result {
             info!(
                 "Successfully committed staged manifests for region {}, new version: {}",

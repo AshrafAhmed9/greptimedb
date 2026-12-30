@@ -18,7 +18,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | --- | --- | --- |
 | `engine` | `src/mito2/src/engine.rs` | `MitoEngine` (the `RegionEngine` impl) and request dispatch |
 | `worker` | `src/mito2/src/worker.rs`, `src/mito2/src/worker/` | Per-region worker loop; write/alter/flush handlers |
-| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. Raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
+| `region/context` | `src/mito2/src/region/context.rs`, `src/mito2/src/region/context/manifest.rs` | `RegionContext` coordinates state and publication. The private fields and raw manager guards stay in the region module. Catchup and GC use `PinnedManifest` to exclude commits across steps. |
 | `region` | `src/mito2/src/region.rs`, `src/mito2/src/region/{state,state_control,version}.rs` | `RegionState` predicates, `RegionStateControl` transitions and copy-on-write `VersionControl` snapshots |
 | `request` | `src/mito2/src/request.rs` | `WriteRequest`/`RegionRequest` types and result channels |
 | `wal` | `src/mito2/src/wal.rs` | Write-ahead log wrapper over `log-store` |
@@ -270,7 +270,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   it until the worker swaps in an instance reloaded from the new manifest
   (`worker/handle_reload.rs`). A tail replay round that fails while the storage holds a newer
   manifest fences a writable leader the same way. Never await a worker sender while holding a
-  manifest guard. The catchup commit (`RegionContext::commit_catchup_locked`, which
+  manifest guard. The catchup commit (`region::context::commit_catchup_locked`, which
   `commit_catchup` wraps) is the exception: it commits as a Follower without the deadline
   check, and a conflict fails the catchup retryably without fencing the region; a retry reopens
   it from the newer manifest.
@@ -413,7 +413,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
-  `RegionContext::update_locked` refuses its commits unless they are staged or the region is
+  `region::context::update_locked` refuses its commits unless they are staged or the region is
   downgrading (a close that must flush downgrades first); only a replay of tails
   (`TailsEditor::Replay`) skips the check, a discard does not, and ending staging checks it
   before `commit_staged_locked`. `RegionContext::commit_catchup` commits an empty edit (a

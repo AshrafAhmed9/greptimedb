@@ -96,6 +96,16 @@ pub(crate) enum AwaitedPromotion {
     OtherOrUnknownMigration,
 }
 
+/// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
+pub(crate) fn with_current_split_base<T>(
+    control: &RegionStateControl,
+    export: &Arc<SplitExport>,
+    prepare: impl FnOnce() -> T,
+) -> Result<T> {
+    let _fence = control.lock_for_split_base(export)?;
+    Ok(prepare())
+}
+
 impl RegionStateControl {
     /// Initializes the state of a newly opened region.
     pub(crate) fn new(
@@ -694,16 +704,6 @@ impl RegionStateControl {
         drop(fence);
         drop(replaced);
         Ok(SplitBase::Started(export))
-    }
-
-    /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
-    pub(crate) fn with_current_split_base<T>(
-        &self,
-        export: &Arc<SplitExport>,
-        prepare: impl FnOnce() -> T,
-    ) -> Result<T> {
-        let _fence = self.lock_for_split_base(export)?;
-        Ok(prepare())
     }
 
     /// Fails if the base of `export` can no longer complete.

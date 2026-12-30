@@ -588,18 +588,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // The frontier moves to the last written entry and sequence, so replaying the
             // WAL after a restart skips everything the memtables held. The WAL must be
             // durable through that entry before the manifest names it.
-            let edit = RegionEdit {
-                files_to_add: Vec::new(),
-                files_to_remove: Vec::new(),
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(discarded_entry_id),
-                flushed_sequence: Some(discarded_sequence),
-                committed_sequence: None,
-                ..Default::default()
-            };
             let result = match durability_barrier.wait(discarded_entry_id).await {
-                Ok(()) => region_ctx.update_manifest_for_discard_unflushed(edit).await,
+                Ok(()) => {
+                    region_ctx
+                        .update_manifest_for_discard_unflushed(
+                            discarded_entry_id,
+                            discarded_sequence,
+                        )
+                        .await
+                }
                 Err(e) => Err(e),
             };
 

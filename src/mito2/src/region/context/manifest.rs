@@ -25,7 +25,7 @@ use crate::error::{RegionBusySnafu, Result};
 use crate::manifest::action::{RegionEdit, RegionManifest, RemovedFile};
 use crate::manifest::manager::RegionManifestManager;
 use crate::manifest::storage::staging::StagingBlobStorage;
-use crate::region::{RegionContext, SplitExport};
+use crate::region::{RegionContext, SplitExport, state_control};
 
 /// Keeps commits out until a replacement is registered or GC has checked its snapshot.
 /// Only exposes the installed manifest and the storage freshness check.
@@ -65,8 +65,9 @@ impl RegionContext {
     pub(crate) async fn wait_for_split_checkpoint(&self, export: &Arc<SplitExport>) -> Result<()> {
         let checkpoint = {
             let manager = self.manager.read().await;
-            self.state_control
-                .with_current_split_base(export, || manager.checkpoint_barrier())?
+            state_control::with_current_split_base(&self.state_control, export, || {
+                manager.checkpoint_barrier()
+            })?
         };
         checkpoint.await;
         self.state_control.ensure_can_finish_split_base(export)
