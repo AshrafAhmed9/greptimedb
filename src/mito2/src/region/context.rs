@@ -360,14 +360,6 @@ impl ManifestWriter<'_> {
     /// Clears the previous session before publishing the partition change. Rejecting all
     /// writes needs only the in-memory directive.
     pub(crate) async fn enter_staging(self, directive: &StagingPartitionDirective) -> Result<()> {
-        let result = self.prepare_staging(directive).await;
-        if result.is_err() {
-            self.ctx.manager.write().await.unset_staging_manifest();
-        }
-        result
-    }
-
-    async fn prepare_staging(&self, directive: &StagingPartitionDirective) -> Result<()> {
         // Entering staging blocks new checkpoints. Wait for earlier cleanup before remap.
         {
             let mut manager = self.ctx.manager.write().await;

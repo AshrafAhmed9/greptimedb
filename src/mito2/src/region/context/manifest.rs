@@ -148,11 +148,10 @@ impl RegionContext {
         Ok((result, lock_wait))
     }
 
-    /// Finish an in-flight staging commit before aborting and rejecting its queued edits.
-    pub(crate) async fn abort_staging_for_close(&self, reject_edits: impl FnOnce()) {
+    /// Finish an in-flight staging commit before leaving staging for close.
+    pub(crate) async fn abort_staging_for_close(&self) {
         let _manager = self.manager.write().await;
         self.state_control.abort_staging();
-        reject_edits();
     }
 
     pub(crate) async fn clear_deleted_files(&self, files: Vec<RemovedFile>) {

@@ -61,12 +61,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A staging region cannot flush, so it leaves staging before the close-time flush
             // below. The manifest lock lets a successful end of staging in progress finish first,
             // after which the region is already out of staging.
-            region
-                .region_ctx
-                .abort_staging_for_close(|| {
-                    self.request_queue.reject_edits_as_not_found(region_id);
-                })
-                .await;
+            region.region_ctx.abort_staging_for_close().await;
+            self.request_queue.reject_edits_as_not_found(region_id);
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
