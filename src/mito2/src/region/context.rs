@@ -43,12 +43,11 @@ use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::region::state::Publication;
 use crate::region::state_control::RegionStateControl;
 use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionOperation,
-    RegionState, TailPublication, TailPublicationStale,
+    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionContext,
+    RegionOperation, RegionState, TailPublication, TailPublicationStale,
 };
 use crate::series_index::SeriesIndexPublication;
 use crate::sst::file::{FileMeta, FileTimeRange, RegionFileId};
-use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::wal::EntryId;
 
 /// Distinguishes a validation refusal before the manifest update from a failed
@@ -59,33 +58,6 @@ pub(crate) enum SeriesIndexPublishFailure {
     Rejected(Error),
     CommitAttemptFailed(Error),
 }
-
-/// State, manifest and lifecycle shared by tasks for one region instance.
-#[derive(Debug)]
-pub(crate) struct RegionContext {
-    /// Serializes publication with state changes that must exclude commits.
-    pub(super) manager: RwLock<RegionManifestManager>,
-    /// Fixed at open so edit producers can intern metadata without taking the lock.
-    file_metadata_interner: FileMetadataInternerRef,
-    conditional_publication: bool,
-    /// State control shared by the worker and background manifest writers.
-    pub(super) state_control: RegionStateControl,
-    /// Whether a tail replay's manifest update has an uncertain result: it may be saved in
-    /// storage without being applied to this instance's manifest. Tracked only without
-    /// conditional publication, where a later update takes a new version instead of
-    /// conflicting with a saved one. A value left by an ended replay task keeps discards busy
-    /// until a replay of this instance publishes or the region is reopened.
-    replay_publication_uncertain: AtomicBool,
-    /// Optional region hook for observing manifest mutations.
-    hook: Option<RegionHookRef>,
-    /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
-    pub(super) stopped: CancellationToken,
-    /// Notifications that the region became writable sent to its worker.
-    #[cfg(test)]
-    pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
-}
-
-pub(crate) type RegionContextRef = Arc<RegionContext>;
 
 impl RegionContext {
     pub(crate) fn new(
@@ -122,6 +94,7 @@ impl RegionContext {
         self.state_control.current_state()
     }
 
+    /// Checks whether a catchup promotion still awaits a Leader or StagingLeader lease.
     pub(crate) fn awaits_leader_lease(&self) -> bool {
         self.state_control.awaits_leader_lease()
     }
@@ -131,7 +104,7 @@ impl RegionContext {
         self.hook.clone()
     }
 
-    /// Block promotions and cancel instance tasks before waiting on the manifest lock.
+    /// Blocks promotions and cancels instance tasks before waiting on the manifest lock.
     pub(crate) async fn stop(&self) {
         self.mark_stopped();
         self.manager.write().await.stop().await;
@@ -140,7 +113,7 @@ impl RegionContext {
     /// Commits the catchup of a region whose manifest is published conditionally as
     /// [RegionContext::commit_catchup] does, with `edit` and under the caller's manifest write lock. The
     /// caller decides whether the region's worker applies `edit` to the region's version.
-    pub(super) async fn commit_catchup_locked(
+    pub(crate) async fn commit_catchup_locked(
         &self,
         manager: &mut RegionManifestManager,
         edit: RegionEdit,
@@ -191,7 +164,7 @@ impl RegionContext {
     /// Commits the staged actions of `manager` as one version under a caller-held write lock.
     /// Returns a [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after dropping
     /// the lock, and the committed actions.
-    pub(super) async fn commit_staged_locked(
+    pub(crate) async fn commit_staged_locked(
         &self,
         manager: &mut RegionManifestManager,
     ) -> Result<(PendingManifestHook, RegionMetaActionList)> {
@@ -230,15 +203,16 @@ impl RegionContext {
         self.stopped.cancel();
     }
 
-    /// Stop publication and block promotion until the worker reloads the instance.
+    /// Stops publication and blocks promotion until the worker reloads the instance.
     pub(crate) async fn fence_for_reload(&self) {
         let mut manager = self.manager.write().await;
         let region_id = manager.manifest().metadata.region_id;
         self.fence_for_reload_locked(&mut manager, region_id).await;
     }
 
-    /// Fences the region for a reload, see [Self::fence_for_reload], if it is still a Writable
-    /// leader at `expected_version`. Returns whether it fenced the region.
+    /// Fences the region for reload only if it is still a normal leader at `expected_version`.
+    /// Returns `Ok(true)` if fenced and `Ok(false)` if either check fails.
+    /// Returns `FlushCancelled` if cancellation wins while acquiring the manifest lock.
     pub(crate) async fn fence_for_reload_if_unchanged(
         &self,
         expected_version: ManifestVersion,
@@ -842,7 +816,7 @@ impl RegionContext {
         .await
     }
 
-    /// Performs the manifest write of [update_locked] without its Leader lease check.
+    /// Performs the manifest write of [Self::update_locked] without its Leader lease check.
     async fn write_locked(
         &self,
         manager: &mut RegionManifestManager,

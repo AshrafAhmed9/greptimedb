@@ -1888,8 +1888,8 @@ impl SeriesIndexTask {
         Self::validate_manual_source(&current, region)
     }
 
-    /// Stop and replacement take precedence over a rejection from an obsolete instance.
-    /// Keep the original admission result if the task still owns this request.
+    /// Preserves the scheduling error unless the worker stopped or the source region
+    /// is no longer valid for this request.
     fn manual_rejection(&self, region: &MitoRegionRef, rejection: Error) -> Error {
         self.current_manual_region(region.region_id)
             .and_then(|current| Self::validate_manual_source(&current, region))

@@ -32,16 +32,19 @@ use crate::region::{RegionContext, SplitExport};
 pub(crate) struct PinnedManifest<'a>(RwLockReadGuard<'a, RegionManifestManager>);
 
 impl PinnedManifest<'_> {
+    /// Reads the installed manifest while the pin prevents local commits.
     pub(crate) fn manifest(&self) -> Arc<RegionManifest> {
         self.0.manifest()
     }
 
+    /// Checks storage for a manifest newer than the last local version.
     pub(crate) async fn has_update(&self) -> Result<bool> {
         self.0.has_update().await
     }
 }
 
 impl RegionContext {
+    /// Blocks local manifest writes until the returned [PinnedManifest] is dropped.
     pub(crate) async fn pin_manifest(&self) -> PinnedManifest<'_> {
         PinnedManifest(self.manager.read().await)
     }
@@ -52,7 +55,7 @@ impl RegionContext {
         manager.is_stopped() && !self.state_control.is_reload_pending()
     }
 
-    /// Stop a GC batch once the instance, version or leadership is no longer current.
+    /// Checks whether a stopped manager, a new version or a follower role invalidates the GC snapshot.
     pub(crate) async fn gc_snapshot_changed(&self, version: ManifestVersion) -> bool {
         let manager = self.manager.read().await;
         manager.is_stopped()
@@ -93,7 +96,7 @@ impl RegionContext {
         stored
     }
 
-    /// Only reuse a local snapshot if the same staging session survived the listing.
+    /// Reuses a current local snapshot only if the staging session survives the storage listing.
     pub(crate) async fn remap_source_manifest(
         &self,
         session_id: u64,
@@ -119,7 +122,7 @@ impl RegionContext {
         (!is_behind && self.state_control.has_valid_leader_lease()).then_some(snapshot)
     }
 
-    /// Recheck after mapping and exclude cleanup and retries until every upload finishes.
+    /// Revalidates the remap and excludes cleanup and retries until the upload finishes.
     pub(crate) async fn stage_remap<T>(
         &self,
         session_id: u64,
@@ -148,12 +151,13 @@ impl RegionContext {
         Ok((result, lock_wait))
     }
 
-    /// Finish an in-flight staging commit before leaving staging for close.
+    /// Waits for an in-flight staging commit before aborting any remaining session on close.
     pub(crate) async fn abort_staging_for_close(&self) {
         let _manager = self.manager.write().await;
         self.state_control.abort_staging();
     }
 
+    /// Clears entries for files that GC has deleted from storage.
     pub(crate) async fn clear_deleted_files(&self, files: Vec<RemovedFile>) {
         self.manager.write().await.clear_deleted_files(files);
     }
@@ -176,10 +180,12 @@ impl RegionContext {
         }
     }
 
+    /// Reads the version of the installed manifest.
     pub(crate) async fn manifest_version(&self) -> ManifestVersion {
         self.manager.read().await.manifest().manifest_version
     }
 
+    /// Checks storage for a manifest newer than the last local version.
     pub(crate) async fn has_update(&self) -> Result<bool> {
         self.manager.read().await.has_update().await
     }

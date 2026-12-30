@@ -98,7 +98,7 @@ impl LeaderState {
         self.mode
     }
 
-    /// Both publication and completion must use the mode captured at edit admission.
+    /// Checks whether the edit began in staging mode.
     pub(crate) fn is_staged_edit(self) -> bool {
         self == Self::EDITING_IN_STAGING
     }

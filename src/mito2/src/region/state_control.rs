@@ -459,12 +459,12 @@ impl RegionStateControl {
     }
 
     /// Blocks lease and catchup promotions before the region cancels its tasks.
-    pub(super) fn mark_stopped(&self) {
+    pub(crate) fn mark_stopped(&self) {
         self.promotion_fence.lock().unwrap().stopped = true;
     }
 
     /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
-    pub(super) fn with_current_split_base<T>(
+    pub(crate) fn with_current_split_base<T>(
         &self,
         export: &Arc<SplitExport>,
         prepare: impl FnOnce() -> T,
@@ -1029,7 +1029,9 @@ impl StagingCommitOutcome {
 /// Only a retry retains both the partition information and the staged manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StagingCommitDecision {
+    /// Keeps the staging session intact for another commit attempt.
     Retry,
+    /// Ends the session and transitions to the supplied state.
     Finish(RegionState),
 }
 
