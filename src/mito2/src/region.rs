@@ -2180,6 +2180,7 @@ mod tests {
         MitoRegion, RegionAction, RegionContext, RegionState, RegionStats, TailPublication,
         TailsEditor,
     };
+    use crate::series_index::SeriesIndexPublication;
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::index::intermediate::IntermediateManager;
@@ -2806,18 +2807,16 @@ mod tests {
         region
             .region_ctx
             .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap();
@@ -2856,18 +2855,16 @@ mod tests {
         let error = region
             .region_ctx
             .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[input],
-                false,
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap_err();
@@ -2904,18 +2901,16 @@ mod tests {
         let error = region
             .region_ctx
             .publish_series_indexes(
-                &RegionEdit {
-                    series_indexes_to_add: vec![output.clone().into()],
-                    series_indexes_to_remove: vec![input_id],
-                    ..Default::default()
-                },
-                None,
-                &metadata,
-                &[stale_input],
-                false,
+                &SeriesIndexPublication::local_for_test(
+                    RegionEdit {
+                        series_indexes_to_add: vec![output.clone().into()],
+                        series_indexes_to_remove: vec![input_id],
+                        ..Default::default()
+                    },
+                    &metadata,
+                    &[stale_input],
+                ),
                 || true,
-                None,
-                None,
             )
             .await
             .unwrap_err();
