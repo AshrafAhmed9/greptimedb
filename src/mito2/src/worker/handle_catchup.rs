@@ -251,7 +251,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let replay = (handover.is_some() && region.replays_source_before_writable()).then(|| {
             self.tail_replay_task(
                 region.clone(),
-                CancellableTaskState::child_of(&region.region_ctx.stopped),
+                CancellableTaskState::with_token(region.region_ctx.child_token()),
             )
         });
         let wal = self.wal.clone();

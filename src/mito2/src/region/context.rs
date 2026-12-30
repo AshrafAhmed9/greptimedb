@@ -39,7 +39,7 @@ use crate::manifest::action::{
 };
 use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::region::state::Publication;
-use crate::region::state_control::RegionStateControl;
+use crate::region::state_control::{self, RegionStateControl};
 use crate::region::{
     IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderMode, LeaderState,
     RegionContext, RegionOperation, RegionState, TailPublication, TailsEditor,
@@ -183,6 +183,26 @@ impl RegionContext {
     pub(crate) async fn stop(&self) {
         self.mark_stopped();
         self.manager.write().await.stop().await;
+    }
+
+    /// Observes the region lifetime without retaining the region or registering a child.
+    pub(crate) fn stop_token(&self) -> RegionStopToken {
+        RegionStopToken(self.stopped.clone())
+    }
+
+    /// Cancelling an individual task must not stop the region.
+    pub(crate) fn child_token(&self) -> CancellationToken {
+        self.stopped.child_token()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_stopped_for_test(&self) {
+        self.mark_stopped();
+    }
+
+    fn mark_stopped(&self) {
+        state_control::mark_stopped(&self.state_control);
+        self.stopped.cancel();
     }
 
     /// Stop publication and block promotion until the worker reloads the instance.
@@ -924,9 +944,20 @@ impl RegionContext {
 
         Ok(())
     }
+}
 
-    pub(crate) fn mark_stopped(&self) {
-        self.state_control.mark_stopped();
-        self.stopped.cancel();
+/// A read-only signal for tasks that outlive their reference to the region.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegionStopToken(CancellationToken);
+
+impl RegionStopToken {
+    /// Returns whether the instance has begun stopping.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Waits for shutdown to start, before the manifest manager necessarily stops.
+    pub(crate) async fn cancelled(&self) {
+        self.0.cancelled().await;
     }
 }

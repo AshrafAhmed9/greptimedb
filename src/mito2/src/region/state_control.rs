@@ -96,6 +96,11 @@ pub(crate) enum AwaitedPromotion {
     OtherOrUnknownMigration,
 }
 
+/// Blocks lease and catchup promotions before the region cancels its tasks.
+pub(crate) fn mark_stopped(control: &RegionStateControl) {
+    control.promotion_fence.lock().unwrap().stopped = true;
+}
+
 /// Prevents a lease from ending the split while the caller prepares its checkpoint wait.
 pub(crate) fn with_current_split_base<T>(
     control: &RegionStateControl,
@@ -501,11 +506,6 @@ impl RegionStateControl {
     /// Returns whether the region is waiting for a reload after [Self::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
-    }
-
-    /// Blocks lease and catchup promotions before replay cancellation.
-    pub(crate) fn mark_stopped(&self) {
-        self.promotion_fence.lock().unwrap().stopped = true;
     }
 
     /// Returns whether the region was stopped, so no catchup promotes it.

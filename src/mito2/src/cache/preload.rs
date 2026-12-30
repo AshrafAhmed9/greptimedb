@@ -52,7 +52,7 @@ use crate::metrics::{
     WRITE_CACHE_INFLIGHT_DOWNLOAD,
 };
 use crate::region::version::Version;
-use crate::region::{LeaderState, MitoRegion, MitoRegionRef};
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef, RegionStopToken};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
 use crate::sst::location;
 use crate::worker::WorkerListener;
@@ -699,7 +699,6 @@ async fn execute_preload_job(
     // Keep only the target file handle alive while downloading. Holding the full Version
     // would pin flushed memtables and unrelated retired SSTs for the whole transfer. Rebuild
     // the target from this handle so an updated Puffin version or Narthex inventory is used.
-    let region_cancel = region.region_ctx.stopped.clone();
     let layer = region.access_layer.clone();
     let object_store = layer.object_store().clone();
     let handle = {
@@ -711,6 +710,7 @@ async fn execute_preload_job(
         };
         handle
     };
+    let region_cancel = region.region_ctx.stop_token();
     drop(region);
 
     let permit = EditPreloadPermit {
@@ -897,7 +897,7 @@ impl Drop for InflightDownloadGuard {
 pub(crate) struct EditPreloadPermit {
     bandwidth: Option<Arc<ByteBucket>>,
     scheduler_cancel: CancellationToken,
-    region_cancel: CancellationToken,
+    region_cancel: RegionStopToken,
 }
 
 impl EditPreloadPermit {
@@ -946,7 +946,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: None,
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: RegionStopToken::default(),
         }
     }
 
@@ -956,7 +956,7 @@ impl EditPreloadPermit {
         Self {
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
             scheduler_cancel: CancellationToken::new(),
-            region_cancel: CancellationToken::new(),
+            region_cancel: RegionStopToken::default(),
         }
     }
 }

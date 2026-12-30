@@ -36,7 +36,7 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
 use common_time::timestamp::TimeUnit;
-pub(crate) use context::SeriesIndexPublishFailure;
+pub(crate) use context::{RegionStopToken, SeriesIndexPublishFailure};
 use datafusion_common::ScalarValue;
 use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
@@ -1819,7 +1819,7 @@ pub(crate) struct RegionContext {
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
     /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
-    pub(crate) stopped: CancellationToken,
+    stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
     #[cfg(test)]
     pub(crate) writable_notifications: AtomicUsize,
