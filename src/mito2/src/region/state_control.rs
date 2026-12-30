@@ -312,20 +312,24 @@ impl RegionStateControl {
     /// 3. [RegionState::Follower] if the leader lease has expired.
     /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
     /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
-    pub(crate) fn finish_staging_commit(&self, outcome: StagingCommitOutcome) -> RegionState {
+    pub(crate) fn finish_staging_commit(
+        &self,
+        outcome: StagingCommitOutcome,
+    ) -> StagingCommitDecision {
         let fence = self.promotion_fence.lock().unwrap();
         let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
-        let next_state = outcome.next_state(fence.downgrade_during_commit, lease_expired);
+        let decision = outcome.resolve(fence.downgrade_during_commit, lease_expired);
+        let next_state = decision.next_state();
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
-        if next_state != RegionState::Leader(LeaderState::STAGING) {
+        if let StagingCommitDecision::Finish(_) = decision {
             self.clear_staging_partition_info();
         }
         info!(
             "Region {} finished staging commit with {:?}, next state: {:?}",
             self.region_id, outcome, next_state
         );
-        next_state
+        decision
     }
 
     /// Returns the partition information for the current staging session.
@@ -996,13 +1000,33 @@ impl StagingCommitOutcome {
         }
     }
 
-    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+    fn resolve(self, downgrade_started: bool, lease_expired: bool) -> StagingCommitDecision {
         match self {
-            Self::MustBecomeFollower => RegionState::Follower,
-            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
-            _ if lease_expired => RegionState::Follower,
-            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
-            Self::MayResumeStaging => RegionState::Leader(LeaderState::STAGING),
+            Self::MustBecomeFollower => StagingCommitDecision::Finish(RegionState::Follower),
+            _ if downgrade_started => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::DOWNGRADING))
+            }
+            _ if lease_expired => StagingCommitDecision::Finish(RegionState::Follower),
+            Self::Committed => {
+                StagingCommitDecision::Finish(RegionState::Leader(LeaderState::NORMAL))
+            }
+            Self::MayResumeStaging => StagingCommitDecision::Retry,
+        }
+    }
+}
+
+/// Only a retry retains both the partition information and the staged manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagingCommitDecision {
+    Retry,
+    Finish(RegionState),
+}
+
+impl StagingCommitDecision {
+    fn next_state(self) -> RegionState {
+        match self {
+            Self::Retry => RegionState::Leader(LeaderState::STAGING),
+            Self::Finish(state) => state,
         }
     }
 }
@@ -1191,7 +1215,7 @@ mod tests {
             (StagingCommitOutcome::MustBecomeFollower, [follower; 4]),
         ] {
             let actual = [(false, false), (false, true), (true, false), (true, true)]
-                .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
+                .map(|(downgrade, expired)| outcome.resolve(downgrade, expired).next_state());
             assert_eq!(actual, expected, "{outcome:?}");
         }
     }
@@ -1259,8 +1283,10 @@ mod tests {
                 state_control.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state =
+            let decision =
                 state_control.finish_staging_commit(StagingCommitOutcome::from_result(result));
+            let state = state_control.current_state();
+            assert_eq!(decision == StagingCommitDecision::Retry, state == staging);
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 state_control.staging_partition_info().is_some(),
