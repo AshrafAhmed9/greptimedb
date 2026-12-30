@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AwaitedPromotion","StagingCommitOutcome"],"struct":["LeaseOutcome","PromotionFence","PromotionOutcome","RegionStateControl"]};

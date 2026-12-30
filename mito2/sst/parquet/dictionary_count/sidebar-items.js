@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_DICTIONARY_BYTES","MAX_KEYS"],"enum":["Run"],"fn":["chunk_range","count","count_ids","count_page","count_valid","dictionary","length_prefixed","run_header","visit_runs"]};
