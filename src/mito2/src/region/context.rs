@@ -667,17 +667,8 @@ impl RegionContext {
         editor: TailsEditor,
     ) -> Result<TailPublication> {
         let mut manager = self.manager.write().await;
-        match self.state() {
-            RegionState::Leader(LeaderState::NORMAL) => {}
-            state
-                if matches!(
-                    state.operation(),
-                    Some(RegionOperation::Alter | RegionOperation::Edit)
-                ) =>
-            {
-                return Ok(TailPublication::Busy);
-            }
-            _ => return Ok(TailPublication::Stale),
+        if let Some(blocker) = self.state().tail_publication_blocker() {
+            return Ok(blocker);
         }
         if manager.manifest().pending_tails != expected {
             return Ok(TailPublication::Stale);
