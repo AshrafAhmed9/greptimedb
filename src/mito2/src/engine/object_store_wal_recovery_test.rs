@@ -2016,15 +2016,11 @@ async fn test_catchup_again_region_changed_during_durability_wait(
             put_row_without_wal(engine, &w.schema).await;
         }
         Interference::OwnCommit => {
-            let mut manager = waiting.region_ctx.manifest_manager.write().await;
+            let mut manager = waiting.region_ctx.manifest_lock_for_test().write().await;
             manager.update(nop_action(), false).await.unwrap();
         }
         Interference::ReloadPending => {
-            let mut manager = waiting.region_ctx.manifest_manager.write().await;
-            waiting
-                .region_ctx
-                .fence_for_reload(&mut manager, REGION_A)
-                .await;
+            waiting.region_ctx.fence_for_reload().await;
         }
         Interference::Close | Interference::CloseWaitFails => {
             let request = RegionRequest::Close(RegionCloseRequest::default());
@@ -3131,7 +3127,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .set_region_role(REGION_A, RegionRole::Follower)
             .unwrap(),
         RegionState::Leader(LeaderState::STAGING) => {
-            let mut manager = region_a.region_ctx.manifest_manager.write().await;
+            let mut manager = region_a.region_ctx.manifest_lock_for_test().write().await;
             region_a.set_staging(&mut manager).await.unwrap();
         }
         RegionState::Leader(LeaderState::NORMAL) => {}
@@ -3577,7 +3573,7 @@ async fn test_wal_pressure_flush_races_with_close() {
         0,
         region_a
             .region_ctx
-            .manifest_manager
+            .manifest_lock_for_test()
             .read()
             .await
             .manifest()

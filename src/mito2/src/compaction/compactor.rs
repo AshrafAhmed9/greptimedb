@@ -2135,7 +2135,7 @@ mod tests {
         for committed_sequence in [100, 101] {
             region
                 .region_ctx
-                .manifest_manager
+                .manifest_lock_for_test()
                 .write()
                 .await
                 .update(

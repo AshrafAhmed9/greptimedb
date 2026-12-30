@@ -14,6 +14,8 @@
 
 //! Shared state and lifecycle of a region instance.
 
+mod manifest;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +25,7 @@ use snafu::ensure;
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::RegionId;
-use tokio::sync::RwLockWriteGuard;
+use tokio::sync::{RwLock, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
@@ -35,52 +37,17 @@ use crate::error::{
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionTruncate, TruncateKind,
 };
 use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::region::state::Publication;
 use crate::region::state_control::RegionStateControl;
 use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, MitoRegionRef, RegionMapRef,
-    TailPublication, TailsEditor,
+    IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderMode, LeaderState,
+    RegionContext, RegionOperation, RegionState, TailPublication, TailsEditor,
 };
-use crate::region::{LeaderMode, RegionOperation};
-use crate::region::{LeaderState, RegionState};
 use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
-use crate::sst::file_metadata::FileMetadataInternerRef;
-
-/// State, manifest and lifecycle shared by tasks for one region instance.
-#[derive(Debug)]
-pub(crate) struct RegionContext {
-    /// Manager to maintain manifest for this region. Logical writes go through
-    /// [`update_locked`](Self::update_locked) (or an [`update_manifest`](Self::update_manifest)
-    /// variant; a replay of pending tails makes the same write unchecked, and the end of staging
-    /// commits through [`commit_staged_locked`](Self::commit_staged_locked)) so they produce a
-    /// [`PendingManifestHook`].
-    pub(crate) manifest_manager: tokio::sync::RwLock<RegionManifestManager>,
-    /// Edit producers share the manager's interner without locking the manifest.
-    /// The manager and its interner are fixed at open for the region's lifetime.
-    file_metadata_interner: FileMetadataInternerRef,
-    /// Whether [`Self::manifest_manager`] publishes the manifest by conditional create, which is
-    /// fixed when the manager is opened.
-    conditional_publication: bool,
-    /// State control shared by the worker and background manifest writers.
-    pub(crate) state_control: RegionStateControl,
-    /// Whether a tail replay's manifest update has an uncertain result: it may be saved in
-    /// storage without being applied to this instance's manifest. Tracked only without
-    /// conditional publication, where a later update takes a new version instead of
-    /// conflicting with a saved one. A value left by an ended replay task keeps discards busy
-    /// until a replay of this instance publishes or the region is reopened.
-    replay_publication_uncertain: AtomicBool,
-    /// Optional region hook for observing manifest mutations.
-    hook: Option<RegionHookRef>,
-    /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
-    pub(crate) stopped: CancellationToken,
-    /// Notifications that the region became writable sent to its worker.
-    #[cfg(test)]
-    pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
-}
 
 /// Distinguishes a validation refusal before the manifest update from a failed
 /// manifest update attempt. Only the latter requires the worker to run recovery
@@ -99,15 +66,15 @@ impl RegionContext {
         node_lease: Arc<NodeLease>,
     ) -> Self {
         RegionContext {
-            conditional_publication: manager.is_conditional_publication(),
-            file_metadata_interner: manager.file_metadata_interner().clone(),
             state_control: RegionStateControl::new(
                 manager.manifest().metadata.region_id,
                 state,
                 node_lease,
                 manager.checkpointer().paused(),
             ),
-            manifest_manager: tokio::sync::RwLock::new(manager),
+            file_metadata_interner: manager.file_metadata_interner().clone(),
+            conditional_publication: manager.is_conditional_publication(),
+            manager: RwLock::new(manager),
             replay_publication_uncertain: AtomicBool::new(false),
             hook,
             stopped: CancellationToken::new(),
@@ -116,17 +83,18 @@ impl RegionContext {
         }
     }
 
-    /// The worker retains the original edit for version control. Share partition expressions
-    /// before cloning, while freshly written or decoded files can still be normalized in place.
-    pub(crate) fn intern_edit_partition_exprs(&self, edit: &mut RegionEdit) {
-        for file in edit
-            .files_to_add
-            .iter_mut()
-            .chain(&mut edit.series_indexes_to_add)
-        {
-            self.file_metadata_interner
-                .intern_partition_expr_in_place(file);
-        }
+    #[cfg(test)]
+    pub(crate) fn state_control_for_test(&self) -> &RegionStateControl {
+        &self.state_control
+    }
+
+    /// Samples the role and operation together for background scheduling.
+    pub(crate) fn state(&self) -> RegionState {
+        self.state_control.current_state()
+    }
+
+    pub(crate) fn awaits_leader_lease(&self) -> bool {
+        self.state_control.awaits_leader_lease()
     }
 
     /// Returns the region hook if one is registered.
@@ -134,93 +102,42 @@ impl RegionContext {
         self.hook.clone()
     }
 
-    pub(crate) async fn manifest_version(&self) -> ManifestVersion {
-        self.manifest_manager
-            .read()
-            .await
-            .manifest()
-            .manifest_version
+    /// Block promotions and cancel instance tasks before waiting on the manifest lock.
+    pub(crate) async fn stop(&self) {
+        self.mark_stopped();
+        self.manager.write().await.stop().await;
     }
 
-    pub(crate) async fn has_update(&self) -> Result<bool> {
-        self.manifest_manager.read().await.has_update().await
-    }
-
-    /// Returns the latest manifest version in storage, at least the installed one. The listing
-    /// runs without the manifest lock, so it does not hold up commits or a stop.
-    pub(crate) async fn latest_stored_version(&self) -> Result<ManifestVersion> {
-        let (store, installed) = {
-            let manager = self.manifest_manager.read().await;
-            (manager.store(), manager.last_version())
-        };
-        store.latest_version(installed).await
-    }
-
-    /// Waits for the in-flight checkpoint of a stopped manager. A stopped manager starts no
-    /// checkpoint, so this instance no longer writes the manifest directory afterwards.
-    ///
-    /// Callers must not hold the manifest lock: this takes its read lock, and the lock is not
-    /// reentrant. Under the lock, use [RegionManifestManager::wait_for_pending_checkpoint]
-    /// instead. The wait itself holds no lock.
-    pub(crate) async fn wait_for_checkpoint_after_stop(&self) {
-        let done = {
-            let manager = self.manifest_manager.read().await;
-            debug_assert!(manager.is_stopped());
-            manager.pending_checkpoint_completion()
-        };
-        done.await;
-    }
-
-    /// Returns the installed manifest version if the storage holds a newer one. The version is
-    /// read under the manifest read lock, which is not held across the listing, so a caller
-    /// rechecks it under the write lock before acting on it. It is the installed version, not
-    /// `last_version`, which a failed commit leaves ahead of it.
-    pub(crate) async fn installed_version_if_updated(&self) -> Result<Option<ManifestVersion>> {
-        let (store, installed) = {
-            let manager = self.manifest_manager.read().await;
-            (manager.store(), manager.manifest().manifest_version)
-        };
-        // Lists without the read lock: held across the listing, it would let a queued writer
-        // block every later reader.
-        Ok(store
-            .has_version_after(installed)
-            .await?
-            .then_some(installed))
+    /// Stop publication and block promotion until the worker reloads the instance.
+    pub(crate) async fn fence_for_reload(&self) {
+        let mut manager = self.manager.write().await;
+        let region_id = manager.manifest().metadata.region_id;
+        self.fence_for_reload_locked(&mut manager, region_id).await;
     }
 
     /// Fences the region for a reload, see [Self::fence_for_reload], if it is still a Writable
     /// leader at `expected_version`. Returns whether it fenced the region.
     pub(crate) async fn fence_for_reload_if_unchanged(
         &self,
-        manager: &mut RegionManifestManager,
-        region_id: RegionId,
         expected_version: ManifestVersion,
-    ) -> bool {
-        let state = self.state_control.current_state();
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        let mut manager = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return crate::error::FlushCancelledSnafu.fail(),
+            manager = self.manager.write() => manager,
+        };
+        let region_id = manager.manifest().metadata.region_id;
+        let state = self.state();
         let version = manager.manifest().manifest_version;
         if state != RegionState::Leader(LeaderState::NORMAL) || version != expected_version {
             info!(
                 "Region {region_id} is {state:?} at manifest version {version}, not a writable leader at version {expected_version}, not fencing it"
             );
-            return false;
+            return Ok(false);
         }
-        self.fence_for_reload(manager, region_id).await;
-        true
-    }
-
-    /// Installs the manifest changes from the current version to the target version (inclusive).
-    ///
-    /// Returns installed [RegionManifest].
-    /// **Note**: This function is not guaranteed to install the target version strictly.
-    /// The installed version may be greater than the target version.
-    pub(crate) async fn install_manifest_to(
-        &self,
-        version: ManifestVersion,
-    ) -> Result<Arc<RegionManifest>> {
-        let mut manager = self.manifest_manager.write().await;
-        manager.install_manifest_to(version).await?;
-
-        Ok(manager.manifest())
+        self.fence_for_reload_locked(&mut manager, region_id).await;
+        Ok(true)
     }
 
     /// Selects the destination from the state acquired by [RegionStateControl::begin_edit]. The region
@@ -236,7 +153,14 @@ impl RegionContext {
         } else {
             ManifestTarget::Committed
         };
-        self.update_manifest(editing, actions, target).await
+        let result = self.update_manifest(editing, actions, target).await;
+        if let Err(error) = &result
+            && error.may_have_persisted_manifest_update()
+        {
+            // Recover the file list before accepting another edit after an uncertain write.
+            self.manager.write().await.stop().await;
+        }
+        result
     }
 
     /// The partition change is staged before the region enters staging mode.
@@ -272,7 +196,60 @@ impl RegionContext {
         .await
     }
 
-    /// Publishes directly to the visible manifest (copy, alter, truncate or flush).
+    /// Publishes files copied into a normal leader.
+    pub(crate) async fn update_manifest_for_copy(
+        &self,
+        edit: RegionEdit,
+    ) -> Result<ManifestVersion> {
+        self.update_committed_action(LeaderState::NORMAL, RegionMetaAction::Edit(edit))
+            .await
+    }
+
+    /// Publishes a schema change during Alter.
+    pub(crate) async fn update_manifest_for_alter(&self, change: RegionChange) -> Result<()> {
+        self.update_committed_action(LeaderState::ALTERING, RegionMetaAction::Change(change))
+            .await
+            .map(|_| ())
+    }
+
+    /// Publishes a truncate that does not retire series indexes separately.
+    pub(crate) async fn update_manifest_for_truncate(
+        &self,
+        truncate: RegionTruncate,
+    ) -> Result<()> {
+        self.update_committed_action(
+            LeaderState::TRUNCATING,
+            RegionMetaAction::Truncate(truncate),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// DiscardUnflushed owns the same operation as truncate but only advances the WAL frontier.
+    pub(crate) async fn update_manifest_for_discard_unflushed(
+        &self,
+        edit: RegionEdit,
+    ) -> Result<()> {
+        self.update_committed_action(LeaderState::TRUNCATING, RegionMetaAction::Edit(edit))
+            .await
+            .map(|_| ())
+    }
+
+    async fn update_committed_action(
+        &self,
+        expected: LeaderState,
+        action: RegionMetaAction,
+    ) -> Result<ManifestVersion> {
+        self.update_manifest(
+            expected,
+            RegionMetaActionList::with_action(action),
+            ManifestTarget::Committed,
+        )
+        .await
+    }
+
+    /// Seeds committed manifest contents in tests without starting a worker operation.
+    #[cfg(test)]
     pub(crate) async fn update_committed(
         &self,
         expected: LeaderState,
@@ -304,7 +281,7 @@ impl RegionContext {
         truncate: RegionTruncate,
         ranges: &[FileTimeRange],
     ) -> Result<Vec<RegionFileId>> {
-        let manager = self.manifest_manager.write().await;
+        let manager = self.manager.write().await;
         let manifest = manager.manifest();
         let region_id = truncate.region_id;
         self.state_control
@@ -393,7 +370,7 @@ impl RegionContext {
         mut edit: RegionEdit,
         check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let mut manager = self.manifest_manager.write().await;
+        let mut manager = self.manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
         self.intern_edit_partition_exprs(&mut edit);
@@ -409,7 +386,7 @@ impl RegionContext {
                 // landed but its reply was lost, the next writer could checkpoint a
                 // view missing this edit. A conditional conflict already fenced us.
                 if !manager.is_stopped() && err.may_have_persisted_manifest_update() {
-                    self.fence_for_reload(&mut manager, manifest.metadata.region_id)
+                    self.fence_for_reload_locked(&mut manager, manifest.metadata.region_id)
                         .await;
                 }
                 return Err(err);
@@ -419,15 +396,25 @@ impl RegionContext {
         Ok((edit, version))
     }
 
+    /// Claim the inputs under the same lock as the pre-hook state check.
+    pub(crate) async fn claim_remote_compaction(
+        &self,
+        claim: impl FnOnce(&RegionManifest) -> Result<()>,
+    ) -> Result<()> {
+        let manager = self.manager.read().await;
+        let manifest = self.remote_compaction_manifest(&manager)?;
+        claim(&manifest)
+    }
+
     /// Returns the manifest for a guarded remote publication. Also used to preflight
     /// the SST hook: do not report files if publication is already known to be invalid.
-    pub(crate) fn remote_compaction_manifest(
+    fn remote_compaction_manifest(
         &self,
         manager: &RegionManifestManager,
     ) -> Result<Arc<RegionManifest>> {
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
-        let state = self.state_control.current_state();
+        let state = self.state();
         ensure!(
             state.can_publish_remote_compaction(),
             UpdateManifestSnafu { region_id, state }
@@ -463,7 +450,7 @@ impl RegionContext {
         metadata: &RegionMetadataRef,
         inputs: &[FileHandle],
         enforce_output_validation: bool,
-        active_region: Option<(&RegionMapRef, &MitoRegionRef)>,
+        is_registered: impl FnOnce() -> bool,
         deadline: Option<tokio::time::Instant>,
         task: Option<&crate::schedule::CancellableTaskState>,
     ) -> std::result::Result<(), SeriesIndexPublishFailure> {
@@ -480,14 +467,14 @@ impl RegionContext {
                             SeriesIndexMergeExpiredSnafu { region_id }.build(),
                         ));
                     }
-                    guard = self.manifest_manager.write() => guard,
+                    guard = self.manager.write() => guard,
                 }
             } else {
                 let cancelled = cancel.cancelled();
                 tokio::select! {
                     biased;
                     _ = cancelled => return Err(SeriesIndexPublishFailure::Rejected(CompactionCancelledSnafu.build())),
-                    guard = self.manifest_manager.write() => guard,
+                    guard = self.manager.write() => guard,
                 }
             }
         } else if let Some(deadline) = deadline {
@@ -498,10 +485,10 @@ impl RegionContext {
                         SeriesIndexMergeExpiredSnafu { region_id }.build(),
                     ));
                 }
-                guard = self.manifest_manager.write() => guard,
+                guard = self.manager.write() => guard,
             }
         } else {
-            self.manifest_manager.write().await
+            self.manager.write().await
         };
         let manifest = manager.manifest();
         let validation = (|| -> Result<()> {
@@ -513,7 +500,7 @@ impl RegionContext {
                 }
             );
             ensure!(
-                self.state_control.current_state().is_normal_or_editing(),
+                self.state().is_normal_or_editing(),
                 SeriesIndexPublicationRejectedSnafu {
                     region_id,
                     reason: "region state blocks maintenance"
@@ -598,14 +585,7 @@ impl RegionContext {
                     }
                 }
             }
-            if let Some((regions, expected)) = active_region {
-                ensure!(
-                    regions
-                        .get_region(region_id)
-                        .is_some_and(|current| Arc::ptr_eq(&current, expected)),
-                    RegionBusySnafu { region_id }
-                );
-            }
+            ensure!(is_registered(), RegionBusySnafu { region_id });
             if let Some(deadline) = deadline {
                 ensure!(
                     tokio::time::Instant::now() < deadline,
@@ -648,9 +628,9 @@ impl RegionContext {
         source: &IndexBuildSource,
         updated: FileMeta,
     ) -> Result<IndexPublication> {
-        let manager = self.manifest_manager.write().await;
+        let manager = self.manager.write().await;
         let manifest = manager.manifest();
-        let current_state = self.state_control.current_state();
+        let current_state = self.state();
         if manager.is_stopped() {
             return Ok(IndexPublication::Stale(
                 IndexPublicationStale::SourceChanged,
@@ -731,8 +711,8 @@ impl RegionContext {
         action_list: RegionMetaActionList,
         editor: TailsEditor,
     ) -> Result<TailPublication> {
-        let mut manager = self.manifest_manager.write().await;
-        match self.state_control.current_state() {
+        let mut manager = self.manager.write().await;
+        match self.state() {
             RegionState::Leader(LeaderState::NORMAL) => {}
             state
                 if matches!(
@@ -817,7 +797,7 @@ impl RegionContext {
         &self,
         abandoned: impl FnOnce() -> bool,
     ) -> Result<Option<PendingManifestHook>> {
-        let mut manager = self.manifest_manager.write().await;
+        let mut manager = self.manager.write().await;
         if !manager.is_conditional_publication() {
             let region_id = manager.manifest().metadata.region_id;
             ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
@@ -826,6 +806,18 @@ impl RegionContext {
         self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
             .await
             .map(Some)
+    }
+
+    /// Revalidate the prepared candidate under the same lock as the handover commit.
+    pub(crate) async fn commit_prepared_catchup(
+        &self,
+        candidate: &crate::region::catchup::CandidateLease<'_>,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<PendingManifestHook> {
+        let mut manager = self.manager.write().await;
+        candidate.check(manager.manifest().metadata.region_id, &manager)?;
+        self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
+            .await
     }
 
     /// Commits the catchup of a region whose manifest is published conditionally as
@@ -867,7 +859,7 @@ impl RegionContext {
     /// validate state or edit applicability — the caller must do so while still
     /// holding the lock (see `update_manifest_with_state_check` and
     /// `MitoRegion::persist_backfilled_metadata_locked`).
-    pub(super) async fn update_locked(
+    pub(crate) async fn update_locked(
         &self,
         manager: &mut RegionManifestManager,
         action_list: RegionMetaActionList,
@@ -896,7 +888,7 @@ impl RegionContext {
         // checkpoint barrier, nor may a region that awaits its Leader lease and may not own the
         // region yet.
         let allow_checkpoint = target == ManifestTarget::Committed
-            && self.state_control.current_state() != RegionState::Leader(LeaderState::DOWNGRADING)
+            && self.state() != RegionState::Leader(LeaderState::DOWNGRADING)
             && !awaited_leader_lease;
         let version = self
             .commit_locked(manager, async |manager| {
@@ -961,14 +953,14 @@ impl RegionContext {
         if let Err(e) = &result {
             error!(e; "Failed to update manifest, region_id: {}", region_id);
             if matches!(e, Error::ManifestVersionConflict { .. }) {
-                self.fence_for_reload(manager, region_id).await;
+                self.fence_for_reload_locked(manager, region_id).await;
             }
         }
         result
     }
 
     /// Checks the leader deadline for a conditionally published manifest.
-    pub(crate) fn ensure_commit_deadline(&self, manager: &RegionManifestManager) -> Result<()> {
+    fn ensure_commit_deadline(&self, manager: &RegionManifestManager) -> Result<()> {
         ensure!(
             !manager.is_conditional_publication() || !self.state_control.is_leader_lease_expired(),
             RegionLeaseExpiredSnafu {
@@ -981,7 +973,7 @@ impl RegionContext {
     /// Fences a region whose manifest another writer has advanced, under the caller's manifest
     /// lock: later commits fail, and the region stays a Follower that no promotion changes until
     /// the worker replaces it with an instance reloaded from the new manifest.
-    pub(crate) async fn fence_for_reload(
+    async fn fence_for_reload_locked(
         &self,
         manager: &mut RegionManifestManager,
         region_id: RegionId,
@@ -1021,7 +1013,7 @@ impl RegionContext {
         // that acquire this lock.
         drop(manager);
 
-        if self.state_control.current_state() == RegionState::Follower {
+        if self.state() == RegionState::Follower {
             warn!(
                 "Region {} becomes follower while updating manifest which may cause inconsistency, manifest version: {version}",
                 region_id
@@ -1047,16 +1039,13 @@ impl RegionContext {
             })
         };
         let wait = timer("manifest_lock");
-        let manager = self.manifest_manager.write().await;
+        let manager = self.manager.write().await;
         drop(wait);
         let _commit = timer("manifest_publish");
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
-        check_state(
-            self.state_control.current_state(),
-            manifest.metadata.region_id,
-        )?;
+        check_state(self.state(), manifest.metadata.region_id)?;
         Self::validate_edit_actions(&manifest, &action_list)?;
         self.update_and_fire(manager, action_list, target).await
     }
@@ -1118,29 +1107,8 @@ impl RegionContext {
         Ok(())
     }
 
-    /// Marks the region stopped as [crate::region::MitoRegion::stop] does before it stops the manifest manager.
-    #[cfg(test)]
-    pub(crate) fn mark_stopped_for_test(&self) {
+    pub(crate) fn mark_stopped(&self) {
         self.state_control.mark_stopped();
         self.stopped.cancel();
     }
-
-    /// Returns whether the region publishes its manifest by conditional create.
-    pub(crate) fn is_conditional_publication(&self) -> bool {
-        self.conditional_publication
-    }
-
-    /// Returns the normal manifest of the region.
-    pub(crate) async fn manifest(&self) -> Arc<crate::manifest::action::RegionManifest> {
-        self.manifest_manager.read().await.manifest()
-    }
-
-    /// Returns the staging manifest of the region.
-    pub(crate) async fn staging_manifest(
-        &self,
-    ) -> Option<Arc<crate::manifest::action::RegionManifest>> {
-        self.manifest_manager.read().await.staging_manifest()
-    }
 }
-
-pub(crate) type RegionContextRef = Arc<RegionContext>;
