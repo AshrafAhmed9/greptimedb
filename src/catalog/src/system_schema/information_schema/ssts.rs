@@ -300,6 +300,14 @@ mod tests {
                 DatanodeInspectKind::CompactionProgress,
                 store_api::compaction_progress::CompactionProgressEntry::schema(),
             ),
+            (
+                DatanodeInspectKind::Caches,
+                store_api::cache_inspect::CacheEntry::schema(),
+            ),
+            (
+                DatanodeInspectKind::SstCache,
+                store_api::cache_inspect::SstCacheEntry::schema(),
+            ),
             (DatanodeInspectKind::SstManifest, ManifestSstEntry::schema()),
             (DatanodeInspectKind::SstStorage, StorageSstEntry::schema()),
             (DatanodeInspectKind::SstIndexMeta, IndexMetaEntry::schema()),
