@@ -210,6 +210,11 @@ impl RegionState {
         self == Self::Follower
     }
 
+    /// Returns whether the region is an idle leader outside staging and downgrade.
+    pub(crate) fn is_normal(self) -> bool {
+        self == Self::Leader(LeaderState::NORMAL)
+    }
+
     /// Preserves the historical region-info flag and the idle leader role transitions.
     pub(crate) fn is_normal_or_staging(self) -> bool {
         matches!(
@@ -221,7 +226,7 @@ impl RegionState {
     /// Classifies a request against one snapshot. Queue order, lease validity and
     /// request-specific prerequisites are checked separately by the worker.
     pub(crate) fn admission(self, region_id: RegionId, action: RegionAction) -> Admission {
-        let normal = self == Self::Leader(LeaderState::NORMAL);
+        let normal = self.is_normal();
         let allowed = match action {
             RegionAction::Copy | RegionAction::DiscardTails | RegionAction::SplitBase => normal,
             RegionAction::SplitDelta => self == Self::Leader(LeaderState::STAGING),
@@ -433,7 +438,7 @@ impl RegionState {
 
     /// A region with pending tails cannot enter staging.
     pub(crate) fn can_replay_tails(self) -> bool {
-        self == Self::Leader(LeaderState::NORMAL)
+        self.is_normal()
             || matches!(
                 self.operation(),
                 Some(RegionOperation::Alter | RegionOperation::Edit)
@@ -442,7 +447,7 @@ impl RegionState {
 
     /// Replay may run during Alter or Edit, but publication must wait for their completion.
     pub(crate) fn tail_publication_blocker(self) -> Option<TailPublication> {
-        if self == Self::Leader(LeaderState::NORMAL) {
+        if self.is_normal() {
             None
         } else if self.can_replay_tails() {
             Some(TailPublication::Busy)

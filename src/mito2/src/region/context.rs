@@ -227,7 +227,7 @@ impl RegionContext {
         let region_id = manager.manifest().metadata.region_id;
         let state = self.state();
         let version = manager.manifest().manifest_version;
-        if state != RegionState::Leader(LeaderState::NORMAL) || version != expected_version {
+        if !state.is_normal() || version != expected_version {
             info!(
                 "Region {region_id} is {state:?} at manifest version {version}, not a writable leader at version {expected_version}, not fencing it"
             );

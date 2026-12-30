@@ -1015,8 +1015,7 @@ impl MitoRegion {
     /// Returns whether the region is a writable leader with its Leader lease, which may run the
     /// work due once it is one.
     pub(crate) fn may_finish_deferred_lease_work(&self) -> bool {
-        self.state() == RegionState::Leader(LeaderState::NORMAL)
-            && !self.state_control().awaits_leader_lease()
+        self.state().is_normal() && !self.state_control().awaits_leader_lease()
     }
 
     /// Persists the backfilled metadata of a writable leader that may commit, under the
